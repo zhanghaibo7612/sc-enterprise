@@ -1,0 +1,1420 @@
+<template>
+  <div class="cad-viewer" v-if="asset">
+    <!-- 顶栏 -->
+    <div class="cv-top">
+      <div class="cv-title"><i class="el-icon-back" @click="$emit('close')"></i> {{ asset.name }}</div>
+      <div class="cv-top-actions">
+        <button class="cv-cloud-btn"><i class="el-icon-upload2"></i> 点云打开</button>
+        <button class="cv-dl-btn" @click="download"><i class="el-icon-download"></i> 下载</button>
+      </div>
+    </div>
+    <!-- 菜单行 -->
+    <div class="cv-menus">
+      <span class="cv-menu">视图 <em>Alt+V</em></span>
+      <span class="cv-menu" :class="{on:selectMenuOn||selectMode!=='all'}" @click="toggleSelectMenu">选择 <em>Alt+S</em></span>
+      <span class="cv-menu" :class="{on:measureMode}" @click="toggleMeasure">测量 <em>Alt+M</em></span>
+      <span class="cv-menu" :class="{on:analysisMode}" @click="toggleAnalysis">分析 <em>Alt+A</em></span>
+      <span class="cv-menu" :class="{on:meshState==='ready'||meshState==='converting'}" @click="loadRealMesh(true)">真实网格 <em>Alt+G</em></span>
+      <span class="cv-menu" :class="{on:!!realSnap||snapLoading}" @click="loadRealSnap(false)">真实快照 <em>Alt+R</em></span>
+      <!-- 选择模式下拉 -->
+      <div class="cv-select-pop" v-show="selectMenuOn">
+        <div class="sp-row">
+          <button class="sp-item" :class="{on:selectMode==='all'}" @click="setSelectMode('all')"><i class="el-icon-box"></i><div>全部</div><em>A</em></button>
+          <button class="sp-item" :class="{on:selectMode==='face'}" @click="setSelectMode('face')"><i class="el-icon-coin"></i><div>面</div><em>Shift+F</em></button>
+          <button class="sp-item" :class="{on:selectMode==='edge'}" @click="setSelectMode('edge')"><i class="el-icon-minus"></i><div>边</div><em>E</em></button>
+          <button class="sp-item" :class="{on:selectMode==='point'}" @click="setSelectMode('point')"><i class="el-icon-aim"></i><div>点</div><em>V</em></button>
+        </div>
+        <div class="sp-foot">选择模式</div>
+      </div>
+    </div>
+    <!-- 工具行 -->
+    <div class="cv-tools">
+      <button class="cv-tool active-green" @click="cycleShade"><i class="el-icon-eleme"></i><div>{{ shadeLabel }}<em class="caret">▾</em></div><span class="hint">显示模式</span></button>
+      <button class="cv-tool" @click="fit"><i class="el-icon-full-screen"></i><div>适应窗口</div><span class="hint">F</span></button>
+      <button class="cv-tool" @click="resetView"><i class="el-icon-refresh"></i><div>重置视图</div><span class="hint">Home</span></button>
+      <button class="cv-tool" :class="{on:viewCubeOn}" @click="viewCubeOn=!viewCubeOn"><i class="el-icon-cube"></i><div>ViewCube</div><span class="hint">视图操作</span></button>
+      <button class="cv-tool" :class="{on:gridOn}" @click="toggleGrid"><i class="el-icon-menu"></i><div>栅格地板</div></button>
+      <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
+    </div>
+    <!-- 3D 视口 -->
+    <div class="cv-viewport" ref="vp">
+      <div class="cv-hints">
+        <div><b>旋转:</b> 鼠标左键</div>
+        <div><b>平移:</b> Shift+鼠标左键</div>
+        <div><b>缩放:</b> 鼠标滚轮</div>
+      </div>
+      <div class="cv-format" v-if="formatTag">{{ formatTag }}</div>
+      <div class="cv-sel-tip" v-if="selectInfo"><i class="el-icon-aim"></i> {{ selectInfo }}</div>
+      <!-- 专有 CAD 解析等待态：只显示进度，不再画占位零件 -->
+      <div class="cv-mesh-banner" key="cv-pending" v-if="pending">
+        <div class="mb-row"><i class="el-icon-loading"></i><b>正在解析并渲染 3D 模型…</b><em>已用时 {{ meshSec }}s</em></div>
+        <div class="mb-prog"><b></b></div>
+        <div class="mb-sub">{{ engineLabel }} 正在把 {{ extLabel }} 转换为可交互网格 · 大文件首次打开约 1–3 分钟，完成后自动切换为可实时旋转 / 缩放 / 测量 / 分析的 3D 模型</div>
+      </div>
+      <div class="cv-mesh-banner err" key="cv-mesh-fail" v-else-if="meshState==='failed' && !meshTri">
+        <div class="mb-row"><i class="el-icon-warning-outline"></i><b>真实几何转换未成功</b></div>
+        <div class="mb-sub">该文件可能不含可导出几何，或本机 {{ engineLabel }} 未就绪</div>
+        <div class="mb-acts">
+          <button class="mb-btn primary" @click="loadRealMesh(true)">重试转换</button>
+          <button class="mb-btn" v-if="ext()!=='wire'" @click="loadRealSnap(false)">查看 eDrawings 快照</button>
+        </div>
+      </div>
+      <!-- ViewCube -->
+      <div class="cv-cube-wrap" key="cv-cube-wrap" v-show="viewCubeOn">
+        <div class="cv-cube" ref="cube" :style="cubeT ? {transform:cubeT} : null">
+          <div class="cf top" @click="snap('top')">TOP</div>
+          <div class="cf bottom" @click="snap('bottom')">BOTTOM</div>
+          <div class="cf front" @click="snap('front')">FRONT</div>
+          <div class="cf back" @click="snap('back')">BACK</div>
+          <div class="cf left" @click="snap('left')">LEFT</div>
+          <div class="cf right" @click="snap('right')">RIGHT</div>
+          <!-- 12 条棱（两面交界面）每条都有蓝色旋转柄，每条棱由两块互相垂直的柄板组成
+               （各贴在一个相邻面的平面上），这样从任何一面正看过去，该面四条边都有柄；
+               单击 → 切到该两面的 45° 平分视角；拖动 → 旋转（竖棱/深棱绕竖轴，横棱绕横轴） -->
+          <div v-for="b in cubeBars" :key="b.key" :class="['cbar','bar-'+b.axis]"
+               :style="{transform:b.tf}"
+               :title="'两面视角：' + b.label + ' · 拖动旋转'"
+               @mousedown.prevent="startEdgeDrag($event, b)"></div>
+        </div>
+        <div class="cv-axis"><i class="ax-z"></i><i class="ax-x"></i><i class="ax-y"></i></div>
+      </div>
+      <!-- 测量标注层：全部用 SVG 在屏幕空间绘制（尺寸界线 + 箭头 + 数值）
+           —— 端点不再画 3D 实体球/方块，改为工程图式的小刻度线 -->
+      <div v-if="measureMode" class="cv-measure-layer">
+        <svg class="cv-anno">
+          <!-- 已完成的测量 -->
+          <g v-for="(m,i) in measures" :key="'anno'+i">
+            <template v-if="m.sp && m.sp.length">
+              <polyline v-if="m.sp.length>1" :points="ptsStr(m.sp)"
+                        fill="none" stroke="#1fae59" stroke-width="1.4" stroke-linejoin="round"/>
+              <!-- 距离：两端箭头 -->
+              <polygon v-for="(a,j) in (m.ar||[])" :key="'ar'+j" :points="a" fill="#1fae59"/>
+              <!-- 端点刻度线 / 十字 -->
+              <line v-for="(t,j) in (m.xt||[])" :key="'xt'+j"
+                    :x1="t[0]" :y1="t[1]" :x2="t[2]" :y2="t[3]"
+                    stroke="#1fae59" stroke-width="1.4" stroke-linecap="round"/>
+            </template>
+          </g>
+          <!-- 草稿：已选点连线 -->
+          <polyline v-if="draftSp.length>1" :points="ptsStr(draftSp)"
+                    fill="none" stroke="#1fae59" stroke-width="1.2" stroke-dasharray="5 4"/>
+          <!-- 预览：起点 → 当前捕捉点 -->
+          <polyline v-if="previewSp" :points="ptsStr(previewSp)"
+                    fill="none" stroke="#1fae59" stroke-width="1.2" stroke-dasharray="5 4"/>
+          <!-- 悬停捕捉：命中的棱边整条高亮（蓝色），让人看清选中的是哪条线 -->
+          <line v-if="hoverEdgeSp" :x1="hoverEdgeSp[0].x" :y1="hoverEdgeSp[0].y"
+                :x2="hoverEdgeSp[1].x" :y2="hoverEdgeSp[1].y"
+                stroke="#2f6cf0" stroke-width="1.8" stroke-opacity=".92"/>
+          <!-- 悬停捕捉点：蓝色小十字 + 类型提示 -->
+          <g v-if="hoverSp">
+            <line :x1="hoverSp.x-5.5" :y1="hoverSp.y" :x2="hoverSp.x+5.5" :y2="hoverSp.y"
+                  stroke="#2f6cf0" stroke-width="1.4"/>
+            <line :x1="hoverSp.x" :y1="hoverSp.y-5.5" :x2="hoverSp.x" :y2="hoverSp.y+5.5"
+                  stroke="#2f6cf0" stroke-width="1.4"/>
+            <text :x="hoverSp.x+9" :y="hoverSp.y-8" class="hv-kind">{{ hoverKindLabel }}</text>
+          </g>
+        </svg>
+        <div v-for="(m,i) in measures" :key="'label'+i" v-show="m.sp && m.sp.length && m.sx!=null"
+             class="cv-measure-label" :style="{left:m.sx+'px',top:m.sy+'px'}">{{ m.text }}</div>
+        <div v-if="previewText && previewPx" class="cv-measure-label preview"
+             :style="{left:previewPx.x+'px',top:previewPx.y+'px'}">{{ previewText }}</div>
+      </div>
+      <!-- 测量工具面板（对齐参考站 CadViewer MeasurementModal） -->
+      <div v-if="measureMode" class="cv-measure-panel">
+        <div class="cmp-head"><b>CAD 查看器测量</b><span class="cmp-close" @click="toggleMeasure">退出 ×</span></div>
+        <div class="cmp-bar"><span>共 {{ measures.length }} 条</span><span class="cmp-link" @click="clearMeasures">清空测量</span></div>
+        <div class="cmp-sub"><span>{{ toolTitle }}</span><span class="cmp-link warn" @click="clearByTool">清除</span></div>
+        <div class="cmp-list">
+          <div class="cmp-item" :class="{act:i===measures.length-1}" v-for="(m,i) in measures" :key="i">
+            <span class="ci-kind">{{ m.kind || '测量' }}</span>
+            <span class="ci-val" :title="m.detail||''">{{ m.text }}</span>
+            <i class="el-icon-delete ci-del" title="删除这一条" @click.stop="removeMeasure(i)"></i>
+          </div>
+          <div class="cmp-empty" v-if="!measures.length">暂无测量数据</div>
+        </div>
+        <div class="cmp-fields">
+          <label>测量类型
+            <select v-model="measureTool" @change="resetMeasureDraft"><option v-for="t in measureTools" :value="t.v">{{ t.label }}</option></select>
+          </label>
+          <label>捕捉模式
+            <select v-model="snapMode"><option v-for="s in snapModes" :value="s.v">{{ s.label }}</option></select>
+          </label>
+        </div>
+        <div class="cmp-tip">{{ measureHint || defaultMeasureHint }}<em v-if="shiftAlign">{{ shiftAlign==='h' ? '水平约束' : '垂直约束' }}</em></div>
+        <div class="cmp-hv" v-if="measureTool==='distance' && lastHV">
+          <span>水平 <b>{{ fmt(lastHV.h) }}</b></span><span>垂直 <b>{{ fmt(lastHV.v) }}</b></span>
+        </div>
+        <div class="cmp-foot">
+          <span v-if="draftPts.length" @click="finishDraft">完成{{ measureTool==='area' ? '区域' : '测量' }}</span>
+          <span v-else @click="remeasure">再次测量</span>
+          <span @click="clearMeasures">清空全部</span>
+          <span v-if="measures.length">共 {{ measures.length }} 项</span>
+        </div>
+      </div>
+      <!-- 分析面板 -->
+      <div v-if="analysisMode" class="cv-analysis-panel">
+        <div class="cmp-head"><b>模型分析</b><span class="cmp-close" @click="toggleAnalysis">退出 ×</span></div>
+        <div v-if="analysis" class="an-body">
+          <div class="an-group"><div class="an-gt">几何统计</div>
+            <div class="an-row"><span>顶点数</span><b>{{ analysis.verts.toLocaleString() }}</b></div>
+            <div class="an-row"><span>三角面数</span><b>{{ analysis.tris.toLocaleString() }}</b></div>
+            <div class="an-row"><span>网格对象</span><b>{{ analysis.meshes }}</b></div>
+          </div>
+          <div class="an-group"><div class="an-gt">包围盒尺寸</div>
+            <div class="an-row"><span>长 X</span><b>{{ fmt(analysis.size.x) }} mm</b></div>
+            <div class="an-row"><span>宽 Y</span><b>{{ fmt(analysis.size.y) }} mm</b></div>
+            <div class="an-row"><span>高 Z</span><b>{{ fmt(analysis.size.z) }} mm</b></div>
+          </div>
+          <div class="an-group"><div class="an-gt">物理属性</div>
+            <div class="an-row"><span>表面积</span><b>{{ fmt(analysis.area) }} mm²</b></div>
+            <div class="an-row"><span>体积</span><b>{{ fmt(analysis.volume) }} mm³</b></div>
+            <div class="an-row"><span>质心</span><b class="an-mono">{{ fmt(analysis.center.x) }}, {{ fmt(analysis.center.y) }}, {{ fmt(analysis.center.z) }}</b></div>
+          </div>
+          <div class="an-note"><i class="el-icon-info"></i> {{ isProxy ? '代理几何数据，仅供演示' : '基于模型三角网格计算' }}，缩放后为场景单位</div>
+          <button class="an-export" @click="exportReport"><i class="el-icon-download"></i> 导出分析报告</button>
+        </div>
+        <div v-else class="cmp-empty">模型解析中…</div>
+      </div>
+      <div class="cv-loading" v-if="loading">模型解析中…</div>
+      <div class="cv-snap" v-if="realSnap || snapLoading">
+        <div class="cv-snap-bar">
+          <b>{{ engineLabel }} 真实渲染</b><span class="cv-snap-sub" v-if="realSnap">· 本机 {{ engineLabel }} 生成，非代理几何</span>
+          <span class="cv-snap-acts">
+            <i class="el-icon-refresh" title="重新渲染" @click="loadRealSnap(true)"></i>
+            <i class="el-icon-close" title="关闭" @click="realSnap=null"></i>
+          </span>
+        </div>
+        <img v-if="realSnap" :src="realSnap"/>
+        <div v-else class="cv-snap-load">{{ engineLabel }} 渲染中…{{ ext()==='wire' ? '（Alias 几何解析，大文件可能需要 1–3 分钟）' : '（大装配体可能需要 1–3 分钟）' }}</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import * as THREE from 'three'
+import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js'
+
+const CAT_EXT = ['catpart','catproduct','catshape','prt']
+const PROPRIETARY_EXT = CAT_EXT.concat(['wire'])
+const MODEL_EXT = ['stl','obj','gltf','glb','ply']
+const FORMAT_LABEL = { stl:'STL 实体网格', obj:'OBJ 网格', gltf:'glTF 场景', glb:'glTF 二进制', ply:'PLY 点云/网格',
+  wire:'WIRE 线框(Alias 专有)', catpart:'CATPart 专有格式' }
+
+export default {
+  name: 'CadViewer',
+  props: { asset: Object, fileUrl: Function },
+  data(){ return { shadeMode:1, viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
+    shadeLabels:['线框','着色+线框','着色'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
+    realSnap:null, snapLoading:false, meshState:'idle', meshTri:0, meshSec:0, cubeT:'',
+    /* ViewCube 的 12 条棱 = 两面交界面，每条都挂着同款蓝色旋转柄，
+       各自对应一个独立视角（两面法线平分方向）。pos 是棱中心在立方体局部坐标里的位置
+       （半边 22px，外扩 0.6px 避免与面共面 z-fighting）；axis：v=沿竖轴Y，h=沿横轴X，d=沿进深Z */
+    cubeEdges:[
+      { cls:'e-fr', axis:'v', pos:[ 22.6,    0,  22.6], faces:['front','right'],   label:'FRONT + RIGHT'   },
+      { cls:'e-fl', axis:'v', pos:[-22.6,    0,  22.6], faces:['front','left'],    label:'FRONT + LEFT'    },
+      { cls:'e-br', axis:'v', pos:[ 22.6,    0, -22.6], faces:['back','right'],    label:'BACK + RIGHT'    },
+      { cls:'e-bl', axis:'v', pos:[-22.6,    0, -22.6], faces:['back','left'],     label:'BACK + LEFT'     },
+      { cls:'e-ft', axis:'h', pos:[   0,  -22.6,  22.6], faces:['front','top'],    label:'FRONT + TOP'     },
+      { cls:'e-fb', axis:'h', pos:[   0,   22.6,  22.6], faces:['front','bottom'], label:'FRONT + BOTTOM'  },
+      { cls:'e-bt', axis:'h', pos:[   0,  -22.6, -22.6], faces:['back','top'],     label:'BACK + TOP'      },
+      { cls:'e-bb', axis:'h', pos:[   0,   22.6, -22.6], faces:['back','bottom'],  label:'BACK + BOTTOM'   },
+      { cls:'e-tr', axis:'d', pos:[ 22.6, -22.6,    0], faces:['top','right'],     label:'TOP + RIGHT'     },
+      { cls:'e-tl', axis:'d', pos:[-22.6, -22.6,    0], faces:['top','left'],      label:'TOP + LEFT'      },
+      { cls:'e-dr', axis:'d', pos:[ 22.6,  22.6,    0], faces:['bottom','right'],  label:'BOTTOM + RIGHT'  },
+      { cls:'e-dl', axis:'d', pos:[-22.6,  22.6,    0], faces:['bottom','left'],   label:'BOTTOM + LEFT'   }
+    ],
+    selectMenuOn:false, selectMode:'all', selectInfo:'',
+    /* 测量工具（对齐参考站 CadViewer MeasurementModal） */
+    measureTool:'distance',
+    measureTools:[
+      {v:'distance', label:'距离'},
+      {v:'area', label:'区域'},
+      {v:'point', label:'点（全局坐标）'},
+      {v:'modelpoint', label:'点（模型坐标）'},
+      {v:'points', label:'多个点（全局）'},
+      {v:'modelpoints', label:'多点（模型）'},
+      {v:'path', label:'路径长度'},
+      {v:'angle', label:'角度'}
+    ],
+    snapMode:'auto', snapModes:[
+      {v:'auto',label:'自动（端点 / 边）'},
+      {v:'vertex',label:'仅端点'},
+      {v:'edge',label:'仅棱边'},
+      {v:'center',label:'三角面中心'},
+      {v:'none',label:'自由（面上点）'}],
+    shiftAlign:'', /* '' | 'h' | 'v'：按住 Shift 时的水平/垂直约束提示 */
+    draftPts:[], draftWorld:[], measureHint:'',
+    /* 屏幕空间标注数据（每帧由 3D 投影刷新） */
+    draftSp:[], previewSp:null, previewText:'', previewPx:null,
+    hoverSp:null, hoverEdgeSp:null, hoverKindLabel:'' } },
+  computed:{
+    shadeLabel(){ return this.shadeLabels[this.shadeMode] },
+    engineLabel(){ return this.ext()==='wire' ? 'Alias' : 'eDrawings' },
+    /* 把 12 条棱展开成 24 块柄板：每条棱两块，各贴在一个相邻面的平面上。
+       原因是柄板是"平面"——只贴一面时，正看另一面有两条边会看不到柄（侧视厚度为 0）。
+       每块板的 transform = 平移到棱心 + 绕"该面法线"自转（把长轴转到棱的方向）+ 朝向该面。
+       CSS 变换从右往左生效，所以朝向写在最后、法线自转写在最前，面内自转写在中间。 */
+    cubeBars(){
+      const FR={ front:'', back:'rotateY(180deg)', right:'rotateY(90deg)', left:'rotateY(-90deg)',
+                 top:'rotateX(90deg)', bottom:'rotateX(-90deg)' };
+      const out=[];
+      (this.cubeEdges||[]).forEach(e=>{
+        const [x,y,z]=e.pos||[0,0,0];
+        const T=`translate3d(${x}px,${y}px,${z}px)`;
+        (e.faces||[]).forEach(f=>{
+          let pre='', post='';            // pre: 绕面法线自转（写在最左）；post: 面内自转
+          if(f==='front'||f==='back'){ if(e.axis==='h') post=' rotateZ(90deg)' }
+          else if(f==='left'||f==='right'){ if(e.axis==='d') pre=' rotateX(90deg)' }
+          else { if(e.axis==='h') pre=' rotateY(90deg)' }
+          out.push({ key:e.cls+'-'+f, axis:e.axis, tf:T+pre+' '+(FR[f]||'')+post,
+                     faces:e.faces, label:e.label });
+        });
+      });
+      return out;
+    },
+    /* 专有格式尚未拿到真实网格时，显示解析等待态（不渲染占位零件） */
+    pending(){
+      return this.isProprietary(this.ext()) && !this.meshTri && this.meshState!=='failed';
+    },
+    extLabel(){ return (FORMAT_LABEL[this.ext()]||'专有 CAD').split(' ')[0] },
+    defaultMeasureHint(){
+      return ({ distance:'在图形中选择两个点作为距离。',
+        area:'选择点序列，双击或按 Esc 完成区域。',
+        point:'选择一个点，读取全局坐标。',
+        modelpoint:'选择一个点，读取模型坐标（mm）。',
+        points:'选择多个点，双击或按 Esc 完成。',
+        modelpoints:'选择多个点，双击或按 Esc 完成。',
+        path:'依次点击路径点，双击或按 Esc 完成，读取路径长度。',
+        angle:'依次选择三个点（第二点为顶点）计算角度。' })[this.measureTool] || '';
+    },
+    /* 面板副标题：当前测量工具名（参考站写法「距离测量 / 清除」） */
+    toolTitle(){
+      const t=(this.measureTools.find(x=>x.v===this.measureTool)||{}).label || '';
+      return t ? t.replace(/（.*?）/g,'') + '测量' : '';
+    },
+    lastHV(){
+      const m=this.measures[this.measures.length-1];
+      return m && m.hv ? m.hv : null;
+    }
+  },
+  watch:{
+    /* 转换期间累计耗时，让长等待有可见反馈 */
+    meshState(v){
+      clearInterval(this._meshSecTimer);
+      if(v==='converting'){ this.meshSec=0; this._meshSecTimer=setInterval(()=>{ this.meshSec++ },1000) }
+    }
+  },
+  mounted(){ this.initScene(); this._key = e=>{
+      if(e.altKey && (e.key==='m'||e.key==='M')){ e.preventDefault(); this.toggleMeasure(); return }
+      if(e.altKey && (e.key==='a'||e.key==='A')){ e.preventDefault(); this.toggleAnalysis(); return }
+      if(e.altKey && (e.key==='r'||e.key==='R')){ e.preventDefault(); this.loadRealSnap(false); return }
+      if(e.altKey && (e.key==='g'||e.key==='G')){ e.preventDefault(); this.loadRealMesh(true,false); return }
+      if(e.altKey && (e.key==='s'||e.key==='S')){ e.preventDefault(); this.toggleSelectMenu(); return }
+      const typ=(e.target&&e.target.tagName||'').toLowerCase();
+      const inField = typ==='input'||typ==='textarea';
+      if(!inField && e.shiftKey && (e.key==='F'||e.key==='f')){ e.preventDefault(); this.setSelectMode('face'); return }
+      if(!inField && !e.altKey && (e.key==='a'||e.key==='A')){ this.setSelectMode('all'); return }
+      if(!inField && !e.altKey && (e.key==='e'||e.key==='E')){ this.setSelectMode('edge'); return }
+      if(!inField && !e.altKey && (e.key==='v'||e.key==='V')){ this.setSelectMode('point'); return }
+      if(e.key==='F'||e.key==='f') this.fit();
+      if(e.key==='Home') this.resetView();
+      if(e.key==='Escape'){
+        if(this.selectMenuOn){ this.selectMenuOn=false; return }
+        if(this._selObj){ this.clearSelection(); return }
+        if(this.measureMode) this.toggleMeasure();
+        else if(this.analysisMode) this.toggleAnalysis();
+        else this.$emit('close')
+      }
+    }; window.addEventListener('keydown',this._key) },
+  beforeDestroy(){ window.removeEventListener('keydown',this._key);
+    cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer);
+    try{ this.clearSelection() }catch(e){}
+    if(this._renderer){ this._renderer.dispose(); this._renderer.domElement.remove() } },
+  methods:{
+    ext(){
+      let e=(this.asset.name||'').split('.').pop().toLowerCase();
+      // 文件名常被去掉扩展名（如 "Aeromax (1) (1)"），用 object_key 兜底判断真实格式
+      if(!MODEL_EXT.includes(e) && !PROPRIETARY_EXT.includes(e)){
+        const k=(this.asset.object_key||'').split('.').pop().toLowerCase();
+        if(k) e=k;
+      }
+      return e;
+    },
+    isProprietary(ext){
+      if (PROPRIETARY_EXT.includes(ext)) return true;
+      // 素材名可能被去掉扩展名，用 object_key 兜底判断
+      const k=(this.asset.object_key||'').toLowerCase();
+      return PROPRIETARY_EXT.some(e=>k.endsWith('.'+e));
+    },
+    initScene(){
+      const vp = this.$refs.vp, W = vp.clientWidth, H = vp.clientHeight;
+      const scene = new THREE.Scene();
+      // 背景交给视口 CSS 渐变（深灰），渲染器透明叠加，接近 eDrawings/CATIA 观察窗质感
+      scene.background = null;
+      const camera = new THREE.PerspectiveCamera(32, W/H, 0.1, 4000);
+      const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true, preserveDrawingBuffer:true });
+      renderer.setClearAlpha(0);
+      renderer.setSize(W,H); renderer.setPixelRatio(window.devicePixelRatio||1);
+      vp.appendChild(renderer.domElement);
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x8e8d99, 1.5));
+      const d = new THREE.DirectionalLight(0xffffff, .95); d.position.set(60,95,45); scene.add(d);
+      const d2 = new THREE.DirectionalLight(0xdfe6ff, .35); d2.position.set(-70,40,-55); scene.add(d2);
+      const grid = new THREE.GridHelper(220, 44, 0x6f7480, 0x4e535c); grid.position.y = -8; grid.visible = true; scene.add(grid);
+      this._grid = grid;
+      const group = new THREE.Group(); scene.add(group); this._group = group;
+      this._camera = camera; this._renderer = renderer; this._scene = scene;
+      // 相机轨道：默认标准等轴测视图（同时看到 TOP / FRONT / RIGHT 三面）
+      this._sph = new THREE.Spherical(95, 0.9553, Math.PI/4);
+      this._target = new THREE.Vector3(0,0,0);
+      this._home = { r:95, phi:0.9553, theta:Math.PI/4 };
+      this.applyCam(camera);
+      this.bindControls(renderer.domElement, vp, camera);
+      this._resize = ()=>{ const w=vp.clientWidth,h=vp.clientHeight;
+        camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h) };
+      window.addEventListener('resize', this._resize);
+      const animate = ()=>{ this._raf = requestAnimationFrame(animate); renderer.render(scene,camera);
+        if(this.measureMode) this.updateAnno(camera, vp);
+      };
+      animate();
+      this.loadModel(group);
+    },
+    /* 根据扩展名选择真实解析器 */
+    loadModel(group){
+      this.clearSelection();
+      const ext = this.ext(), url = this.fileUrl(this.asset) + '&v=' + Date.now();
+      const finish = (obj, isReal) => {
+        this._group.add(obj); this._wire = obj.userData && obj.userData.wire;
+        this.loading = false;
+        this.formatTag = FORMAT_LABEL[ext] || (isReal ? '3D 网格' : FORMAT_LABEL.catpart);
+        this.collectMeshes(obj);
+        this.fitReal(obj);
+      };
+      // 专有 CAD 格式（CATPart/WIRE）：不画占位零件，直接展示解析等待态，真实网格就绪后自动切入
+      if (this.isProprietary(ext)) {
+        this.loading = false;                                  // 交给统一等待态，避免“模型解析中”文字重叠
+        this.formatTag = (FORMAT_LABEL[ext]||'专有 CAD') + ' · 解析中';
+        this.loadRealMesh(false, true);   // 真实几何：eDrawings/Alias->STL->three.js 实时渲染
+        return;
+      }
+      if (ext==='stl') {
+        new STLLoader().load(url, raw=>{
+          let geo=raw;
+          try{ if(geo.attributes.normal) geo.deleteAttribute('normal'); geo=mergeVertices(geo,1e-4); geo.computeVertexNormals() }
+          catch(e){ geo.computeVertexNormals() }
+          const mesh = new THREE.Mesh(geo, this.stdMat());
+          const wire = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32),
+            new THREE.LineBasicMaterial({ color:0x2b2f33, transparent:true, opacity:.5 }));
+          mesh.userData.wire = wire; mesh.add(wire);
+          finish(mesh, true);
+        }, undefined, e=>{ console.error('[CadViewer] STL load fail:', e && e.message || e); this.fallback(group, ext) });
+      } else if (ext==='obj') {
+        new OBJLoader().load(url, obj=>{ obj.traverse(o=>{ if(o.isMesh){ o.material=this.stdMat(); o.userData.wire=null } }); finish(obj, true) },
+          undefined, ()=>this.fallback(group, ext));
+      } else if (ext==='gltf' || ext==='glb') {
+        new GLTFLoader().load(url, g=>finish(g.scene, true), undefined, ()=>this.fallback(group, ext));
+      } else if (ext==='ply') {
+        new PLYLoader().load(url, raw=>{ let geo=raw;
+          try{ if(geo.attributes.normal) geo.deleteAttribute('normal'); geo=mergeVertices(geo,1e-4); geo.computeVertexNormals() }
+          catch(e){ geo.computeVertexNormals() }
+          const mesh = new THREE.Mesh(geo, this.stdMat());
+          mesh.userData.wire = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32),
+            new THREE.LineBasicMaterial({ color:0x2b2f33, transparent:true, opacity:.5 }));
+          mesh.add(mesh.userData.wire); finish(mesh, true) },
+          undefined, ()=>this.fallback(group, ext));
+      } else {
+        // CATPart 等专有格式或图片/媒体：示意模型（曲面面板，可贴图片纹理）
+        this.fallback(group, ext);
+      }
+    },
+    fallback(group, ext){
+      if (ext && CAT_EXT.includes(ext)) this.formatTag = FORMAT_LABEL.catpart;
+      else if (ext && ext!=='wire') this.formatTag = '';
+      const geo = new THREE.PlaneGeometry(56, 40, 60, 44);
+      const pos = geo.attributes.position;
+      for(let i=0;i<pos.count;i++){
+        const x=pos.getX(i), y=pos.getY(i);
+        pos.setZ(i, 3.2*Math.cos(x/18) + 2.2*Math.sin(y/11) + Math.abs(x)/24 - 1.6);
+      }
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({ color:0xdfe3ea, metalness:.5, roughness:.38, side:THREE.DoubleSide });
+      if (this.asset.file_type === 'image') {
+        new THREE.TextureLoader().load(this.fileUrl(this.asset), tex => {
+          tex.encoding = THREE.sRGBEncoding;
+          mat.map = tex; mat.color.set(0xffffff); mat.metalness = .3; mat.roughness = .5;
+          mat.needsUpdate = true;
+        }, undefined, ()=>{});
+      }
+      const mesh = new THREE.Mesh(geo, mat); mesh.rotation.x = -Math.PI/2.4; group.add(mesh);
+      const wire = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 12),
+        new THREE.LineBasicMaterial({ color:0x2b2f33, transparent:true, opacity:.55 }));
+      wire.rotation.x = mesh.rotation.x; group.add(wire); this._wire = wire;
+      this._mesh = mesh; this._meshes = [mesh];
+      this.loading = false;
+    },
+    stdMat(){ return new THREE.MeshStandardMaterial({ color:0xf6f8fb, metalness:.05, roughness:.42, side:THREE.DoubleSide }) },
+    collectMeshes(obj){ const list=[]; obj.traverse(o=>{ if(o.isMesh||o.isLineSegments) list.push(o) }); this._meshes = list; this.computeAnalysis() },
+    /* 从三角网格计算模型分析数据（原始局部坐标，缩放前） */
+    computeAnalysis(){
+      try{
+        const meshes=(this._meshes||[]).filter(o=>o.isMesh && o.geometry && o.geometry.attributes.position);
+        if(!meshes.length) return;
+        let verts=0, tris=0, area=0, vol=0;
+        const a=new THREE.Vector3(), b=new THREE.Vector3(), c=new THREE.Vector3(), ab=new THREE.Vector3(), ac=new THREE.Vector3(), cross=new THREE.Vector3();
+        const centroid=new THREE.Vector3(); let cw=0;
+        meshes.forEach(m=>{
+          const pos=m.geometry.attributes.position, idx=m.geometry.index;
+          verts+=pos.count;
+          const n=idx?idx.count:pos.count;
+          for(let i=0;i<n;i+=3){
+            const i0=idx?idx.getX(i):i, i1=idx?idx.getX(i+1):i+1, i2=idx?idx.getX(i+2):i+2;
+            a.fromBufferAttribute(pos,i0); b.fromBufferAttribute(pos,i1); c.fromBufferAttribute(pos,i2);
+            ab.subVectors(b,a); ac.subVectors(c,a); cross.crossVectors(ab,ac);
+            const ar=cross.length()/2; area+=ar;
+            tris++;
+            vol+=a.dot(cross)/6;
+            centroid.addScaledVector(a.add(b).add(c).multiplyScalar(1/3), ar); cw+=ar;
+          }
+        });
+        const box=new THREE.Box3().setFromObject(this._group);
+        const size=box.getSize(new THREE.Vector3());
+        if(cw>0) centroid.multiplyScalar(1/cw);
+        this.analysis={ verts, tris, meshes:meshes.length, size, area, volume:Math.abs(vol), center:centroid };
+      }catch(e){ console.error('[CadViewer] analysis fail:',e); this.analysis=null }
+    },
+    fmt(v){ return Math.abs(v)>=1000 ? v.toFixed(0) : v.toFixed(2) },
+    /* 归一化 + 按当前视角自适应取景距离：模型在视口里大小稳定，接近 CAD 制图视图 */
+    fitReal(obj){
+      const box = new THREE.Box3().setFromObject(obj);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const s = 60 / maxDim;                       // 先归一化到 60 单位
+      obj.scale.setScalar(s);
+      obj.position.set(-center.x*s, -center.y*s, -center.z*s);   // 几何中心对齐原点
+      obj.updateMatrixWorld(true);
+      const b2 = new THREE.Box3().setFromObject(obj);
+      // 栅格地板贴到模型最低点下方，避免穿过车身
+      if (this._grid) this._grid.position.y = b2.min.y - 0.8;
+      const cam = this._camera;
+      const dir = new THREE.Vector3().setFromSpherical(this._sph).normalize();   // target→相机
+      const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0,1,0), dir).normalize();
+      const up = new THREE.Vector3().crossVectors(dir, right).normalize();
+      const tanV = Math.tan(THREE.MathUtils.degToRad(cam.fov)/2);
+      const tanH = tanV * (cam.aspect || 1);
+      let r = 0;
+      for (let i=0;i<8;i++){
+        const p = new THREE.Vector3(i&1?b2.max.x:b2.min.x, i&2?b2.max.y:b2.min.y, i&4?b2.max.z:b2.min.z);
+        const along = p.dot(dir), px = Math.abs(p.dot(right)), py = Math.abs(p.dot(up));
+        // 横向留 1.75 档、纵向留 1.5 档余量：等轴测下模型占屏宽约 55%
+        r = Math.max(r, along + px/tanH*1.00, along + py/tanV*0.88);
+      }
+      this._target.set(0,0,0);
+      this._sph.radius = r || 95;
+      this._home = { r:this._sph.radius, phi:this._sph.phi, theta:this._sph.theta };
+      this.applyCam(cam);
+    },
+    bindControls(el, vp, camera){
+      let drag=false, pan=false, lx=0, ly=0, moved=false;
+      el.addEventListener('contextmenu', e=>e.preventDefault());
+      el.addEventListener('mousedown', e=>{ drag=true; moved=false; pan=e.shiftKey||e.button===1||e.button===2; lx=e.clientX; ly=e.clientY });
+      window.addEventListener('mouseup', ()=>{ drag=false });
+      window.addEventListener('mousemove', e=>{
+        if(!drag) return;
+        const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY;
+        if(Math.abs(dx)+Math.abs(dy)>2) moved=true;
+        if(pan){
+          // 抓取式平移：目标点朝鼠标反方向跑，模型看起来就跟着鼠标走。
+          // 方向一律取自相机自身 right/up（底视图 camera.up=(0,0,1)、侧视图都不再错），
+          // 步长按视口高度换算成「每像素对应多少世界单位」，做到 1:1 跟手。
+          camera.updateMatrixWorld();
+          const right=new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld,0);
+          const up=new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld,1);
+          const k=2*this._sph.radius*Math.tan(THREE.MathUtils.degToRad(camera.fov)/2)/((vp&&vp.clientHeight)||720);
+          this._target.addScaledVector(right,-dx*k);
+          this._target.addScaledVector(up, dy*k);
+        } else {
+          // phi 允许越过水平线：上限 1.55 会把视角锁死在赤道以上，底视图转不出来
+          this._sph.theta -= dx*0.006; this._sph.phi = Math.max(0.02, Math.min(Math.PI-0.02, this._sph.phi - dy*0.006));
+        }
+        this.applyCam(camera);
+      });
+      el.addEventListener('wheel', e=>{ e.preventDefault();
+        this._sph.radius = Math.max(15, Math.min(600, this._sph.radius * (e.deltaY>0?1.1:0.9)));
+        this.applyCam(camera) }, { passive:false });
+      // 测量模式：点击模型表面拾取点（拖拽不触发）
+      el.addEventListener('click', e=>{
+        if(moved || e.button!==0) return;
+        if(this.measureMode) this.pickMeasurePoint(e);
+        else if(!this.analysisMode) this.doSelect(e);
+      });
+      // 测量模式下移动鼠标实时预览；Shift 键用于水平/垂直对齐约束
+      el.addEventListener('mousemove', e=>{ if(this.measureMode && !drag) this.hoverMeasure(e) });
+      el.addEventListener('dblclick', e=>{ if(this.measureMode && this.draftPts.length>=2){ e.preventDefault(); this.finishDraft() } });
+    },
+    /* ---- 测量工具 ---- */
+    toggleMeasure(){
+      this.measureMode=!this.measureMode;
+      if(this.measureMode) this.analysisMode=false;
+      if(!this.measureMode) this.clearMeasureDraft();
+      else this.measureHint=this.defaultMeasureHint;
+    },
+    /* ---- 分析工具 ---- */
+    toggleAnalysis(){
+      this.analysisMode=!this.analysisMode;
+      if(this.analysisMode){ this.measureMode=false; this.clearMeasureDraft(); if(!this.analysis) this.computeAnalysis() }
+    },
+    exportReport(){
+      const a=this.analysis; if(!a) return this.$message.warning('暂无分析数据');
+      const lines=[
+        '模型分析报告', '文件：'+this.asset.name,
+        '生成时间：'+new Date().toLocaleString(), '',
+        '【几何统计】', '顶点数：'+a.verts, '三角面数：'+a.tris, '网格对象：'+a.meshes, '',
+        '【包围盒尺寸 mm】', '长 X：'+this.fmt(a.size.x), '宽 Y：'+this.fmt(a.size.y), '高 Z：'+this.fmt(a.size.z), '',
+        '【物理属性】', '表面积 mm²：'+this.fmt(a.area), '体积 mm³：'+this.fmt(a.volume),
+        '质心 (x,y,z)：'+this.fmt(a.center.x)+', '+this.fmt(a.center.y)+', '+this.fmt(a.center.z), '',
+        this.isProxy ? '注：代理几何数据，仅供演示' : '注：基于模型三角网格计算'
+      ];
+      const blob=new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'});
+      const url=URL.createObjectURL(blob), el=document.createElement('a');
+      el.href=url; el.download=(this.asset.name||'model')+'_分析报告.txt'; el.click(); URL.revokeObjectURL(url);
+      this.$message.success('分析报告已导出');
+    },
+    /* ---- 选择工具（全部 / 面 / 边 / 点） ---- */
+    toggleSelectMenu(){ this.selectMenuOn=!this.selectMenuOn },
+    setSelectMode(m){ this.selectMode=m; this.selectMenuOn=false; this.clearSelection();
+      const names={all:'全部',face:'面',edge:'边',point:'点'};
+      this.selectInfo='选择模式：'+(names[m]||m)+' · 点击模型进行选择';
+      this.$message.success('选择模式：'+(names[m]||m)) },
+    clearSelection(){
+      if(!this._selObj) return;
+      this._scene.remove(this._selObj);
+      if(this._selObj.geometry) this._selObj.geometry.dispose();
+      if(this._selObj.material) this._selObj.material.dispose();
+      this._selObj=null; this.selectInfo='';
+    },
+    raycastHit(e){
+      if(!this._renderer||!this._meshes) return null;
+      const el=this._renderer.domElement, r=el.getBoundingClientRect();
+      const mouse=new THREE.Vector2(((e.clientX-r.left)/r.width)*2-1, -((e.clientY-r.top)/r.height)*2+1);
+      const ray=new THREE.Raycaster(); ray.setFromCamera(mouse,this._camera);
+      const meshes=(this._meshes||[]).filter(o=>o.isMesh&&o.visible);
+      const hits=ray.intersectObjects(meshes,false);
+      return hits.length?hits[0]:null;
+    },
+    /* ---------- 屏幕投影 / 端点·棱边捕捉 ---------- */
+    vpSize(){ const vp=this.$refs.vp; return { w:(vp&&vp.clientWidth)||1, h:(vp&&vp.clientHeight)||1 } },
+    screenOf(v){
+      const {w,h}=this.vpSize();
+      const p=v.clone().project(this._camera);
+      return { x:(p.x+1)*0.5*w, y:(1-p.y)*0.5*h };
+    },
+    /* 棱边集合：EdgesGeometry 生成的 LineSegments，每 6 个 float 一条线段（随物体局部坐标） */
+    edgeSets(){
+      if(this._edgeSets && this._edgeSets.src===this._meshes) return this._edgeSets.sets;
+      const sets=[];
+      (this._meshes||[]).forEach(o=>{
+        const pos=o.isLineSegments && o.geometry && o.geometry.attributes.position;
+        if(pos && pos.count>=2) sets.push({ wire:o, arr:pos.array });
+      });
+      this._edgeSets={ src:this._meshes, sets };
+      return sets;
+    },
+    /* 在屏幕空间找最近的端点 / 棱边（像素距离，符合视觉直觉）。
+       顶点阈值 12px、棱边 16px，都没命中就退回面片上的点。 */
+    findSnap(hit){
+      const mode=this.snapMode;
+      const face={ world:hit.point.clone(), kind:'face', edge:null };
+      if(mode==='none') return face;
+      const o=hit.object, geo=o.geometry, pos=geo&&geo.attributes.position;
+      if(mode==='center'){
+        const f=hit.face;
+        if(f && pos){
+          const idx=geo.index, ids=[f.a,f.b,f.c].map(i=>idx?idx.getX(i):i);
+          const c=new THREE.Vector3();
+          ids.forEach(i=>c.add(new THREE.Vector3().fromBufferAttribute(pos,i)));
+          return { world:c.multiplyScalar(1/3).applyMatrix4(o.matrixWorld), kind:'center', edge:null };
+        }
+        return face;
+      }
+      const {w:W,h:H}=this.vpSize();
+      const ps=this.screenOf(hit.point);
+      const vpM=new THREE.Matrix4().multiplyMatrices(this._camera.projectionMatrix, this._camera.matrixWorldInverse);
+      const m4=new THREE.Matrix4();
+      const allowV=(mode==='auto'||mode==='vertex'), allowE=(mode==='auto'||mode==='edge');
+      let bestV=null, bVd=Infinity, bestE=null, bEd=Infinity;
+      const p1=[0,0], p2=[0,0];
+      const sets=this.edgeSets();
+      for(let s=0;s<sets.length;s++){
+        const st=sets[s]; st.wire.updateWorldMatrix(true,false);
+        m4.multiplyMatrices(vpM, st.wire.matrixWorld);
+        const e=m4.elements, arr=st.arr;
+        const prj=(x,y,z,out)=>{
+          const cw=e[3]*x+e[7]*y+e[11]*z+e[15];
+          if(cw<=1e-6) return false;
+          out[0]=((e[0]*x+e[4]*y+e[8]*z+e[12])/cw+1)*0.5*W;
+          out[1]=(1-((e[1]*x+e[5]*y+e[9]*z+e[13])/cw))*0.5*H;
+          return true;
+        };
+        for(let i=0;i+5<arr.length;i+=6){
+          const x1=arr[i],y1=arr[i+1],z1=arr[i+2],x2=arr[i+3],y2=arr[i+4],z2=arr[i+5];
+          if(!prj(x1,y1,z1,p1) || !prj(x2,y2,z2,p2)) continue;
+          if(allowV){
+            let d=(p1[0]-ps.x)*(p1[0]-ps.x)+(p1[1]-ps.y)*(p1[1]-ps.y);
+            if(d<bVd){ bVd=d; bestV={x:x1,y:y1,z:z1,wire:st.wire} }
+            d=(p2[0]-ps.x)*(p2[0]-ps.x)+(p2[1]-ps.y)*(p2[1]-ps.y);
+            if(d<bVd){ bVd=d; bestV={x:x2,y:y2,z:z2,wire:st.wire} }
+          }
+          if(allowE){
+            const ax=p2[0]-p1[0], ay=p2[1]-p1[1], l2=ax*ax+ay*ay;
+            let t=l2>1e-9 ? ((ps.x-p1[0])*ax+(ps.y-p1[1])*ay)/l2 : 0;
+            t=Math.max(0,Math.min(1,t));
+            const qx=p1[0]+ax*t, qy=p1[1]+ay*t;
+            const d=(ps.x-qx)*(ps.x-qx)+(ps.y-qy)*(ps.y-qy);
+            if(d<bEd){ bEd=d; bestE={a:[x1,y1,z1], b:[x2,y2,z2], t, wire:st.wire} }
+          }
+        }
+      }
+      // 顶点 / 棱边各自有容差；两者都命中时取更近的那个——
+      // 靠近棱边中段时边距离≈0、顶点距离>0，自然选中"线"；靠近转角时才选"点"
+      const V_T=9*9, E_T=14*14;
+      const useV=bestV && bVd<=V_T && (!bestE || bVd<=bEd);
+      if(useV){
+        const wv=new THREE.Vector3(bestV.x,bestV.y,bestV.z).applyMatrix4(bestV.wire.matrixWorld);
+        return { world:wv, kind:'vertex', edge:null };
+      }
+      if(bestE && bEd<=E_T){
+        const wa=new THREE.Vector3(bestE.a[0],bestE.a[1],bestE.a[2]).applyMatrix4(bestE.wire.matrixWorld);
+        const wb=new THREE.Vector3(bestE.b[0],bestE.b[1],bestE.b[2]).applyMatrix4(bestE.wire.matrixWorld);
+        const at=wa.clone().lerp(wb,bestE.t);
+        // 边段可能短到只有几像素（细分网格），沿边方向延长，让"选中的线"看得见
+        const segLen=wa.distanceTo(wb);
+        let ea=wa, eb=wb;
+        if(segLen < 2.2){
+          const d=(segLen>1e-6)? wb.clone().sub(wa).normalize() : new THREE.Vector3(1,0,0);
+          ea=at.clone().addScaledVector(d,-2.2); eb=at.clone().addScaledVector(d,2.2);
+        }
+        return { world:at, kind:'edge', edge:[ea,eb] };
+      }
+      return face;
+    },
+    doSelect(e){
+      this.selectMenuOn=false;
+      const hit=this.raycastHit(e);
+      this.clearSelection();
+      if(!hit) return;
+      const o=hit.object; o.updateMatrixWorld();
+      if(this.selectMode==='all'){
+        const box=new THREE.Box3().setFromObject(o);
+        const helper=new THREE.Box3Helper(box, 0x35b57f);
+        if(helper.material){ helper.material.depthTest=false; helper.material.transparent=true; helper.material.opacity=.9 }
+        helper.renderOrder=997; this._scene.add(helper); this._selObj=helper;
+        const gb=o.geometry.boundingBox || (o.geometry.computeBoundingBox(), o.geometry.boundingBox);
+        const s=(gb||new THREE.Box3()).getSize(new THREE.Vector3());
+        this.selectInfo='已选择整体 · '+s.x.toFixed(1)+'×'+s.y.toFixed(1)+'×'+s.z.toFixed(1)+' mm';
+        return;
+      }
+      const f=hit.face;
+      if(!f) return;
+      const pos=o.geometry.attributes.position, mw=o.matrixWorld;
+      const lA=new THREE.Vector3().fromBufferAttribute(pos,f.a);
+      const lB=new THREE.Vector3().fromBufferAttribute(pos,f.b);
+      const lC=new THREE.Vector3().fromBufferAttribute(pos,f.c);
+      const vA=lA.clone().applyMatrix4(mw), vB=lB.clone().applyMatrix4(mw), vC=lC.clone().applyMatrix4(mw);
+      if(this.selectMode==='face'){
+        const g=new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute([vA.x,vA.y,vA.z, vB.x,vB.y,vB.z, vC.x,vC.y,vC.z],3));
+        g.computeVertexNormals();
+        const m=new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color:0x35b57f, transparent:true, opacity:.6, side:THREE.DoubleSide, depthTest:false }));
+        m.renderOrder=998; this._scene.add(m); this._selObj=m;
+        const area=0.5*lA.clone().sub(lB).cross(lC.clone().sub(lB)).length();
+        this.selectInfo='已选择一个面 · 面积 '+area.toFixed(1)+' mm²';
+      } else if(this.selectMode==='edge'){
+        const wedges=[[vA,vB],[vB,vC],[vC,vA]], ledges=[[lA,lB],[lB,lC],[lC,lA]];
+        let bi=0, bd=Infinity;
+        wedges.forEach(([p,q],idx)=>{ const cp=new THREE.Vector3(); new THREE.Line3(p,q).closestPointToPoint(hit.point,true,cp);
+          const d=cp.distanceTo(hit.point); if(d<bd){ bd=d; bi=idx } });
+        const g=new THREE.BufferGeometry().setFromPoints(wedges[bi]);
+        const m=new THREE.Line(g, new THREE.LineBasicMaterial({ color:0x35b57f, depthTest:false }));
+        m.renderOrder=998; this._scene.add(m); this._selObj=m;
+        this.selectInfo='已选择一条边 · 长 '+ledges[bi][0].distanceTo(ledges[bi][1]).toFixed(2)+' mm';
+      } else if(this.selectMode==='point'){
+        let bi=0, bd=Infinity;
+        [vA,vB,vC].forEach((p,idx)=>{ const d=p.distanceTo(hit.point); if(d<bd){ bd=d; bi=idx } });
+        const world=[vA,vB,vC][bi], local=[lA,lB,lC][bi];
+        const m=new THREE.Mesh(new THREE.SphereGeometry(1.1,16,12), new THREE.MeshBasicMaterial({ color:0x35b57f, depthTest:false }));
+        m.position.copy(world); m.renderOrder=999; this._scene.add(m); this._selObj=m;
+        this.selectInfo='已选择一个点 ('+local.x.toFixed(1)+', '+local.y.toFixed(1)+', '+local.z.toFixed(1)+')';
+      }
+    },
+    raycast(e){
+      if(!this._renderer||!this._meshes) return null;
+      const el=this._renderer.domElement, r=el.getBoundingClientRect();
+      const mouse=new THREE.Vector2(((e.clientX-r.left)/r.width)*2-1, -((e.clientY-r.top)/r.height)*2+1);
+      const ray=new THREE.Raycaster(); ray.setFromCamera(mouse,this._camera);
+      const meshes=this._meshes.filter(o=>o.isMesh&&o.visible);
+      const hits=ray.intersectObjects(meshes,false);
+      return hits.length ? hits[0].point : null;
+    },
+    /* 取测量点：按捕捉模式吸附到端点 / 棱边 / 面中心，返回 {world, local, kind, edge}。
+       尺寸用 local（模型原始 mm），视觉用 world（已缩放，画在正确位置）。 */
+    measurePointAt(e){
+      const hit=this.raycastHit(e);
+      if(!hit) return null;
+      const snap=this.findSnap(hit);
+      const world=snap.world.clone();
+      // Shift 水平/垂直对齐：约束到与前一点相同的 Y（水平）或相同的水平位置（垂直）
+      if(e.shiftKey && this.draftWorld.length){
+        const prev=this.draftWorld[this.draftWorld.length-1];
+        if(this.shiftAlign==='h') world.y=prev.y;
+        else if(this.shiftAlign==='v'){ world.x=prev.x; world.z=prev.z }
+      }
+      const local=hit.object.worldToLocal(world.clone());
+      return { world, local, kind:snap.kind, edge:snap.edge };
+    },
+    pickMeasurePoint(e){
+      const p=this.measurePointAt(e);
+      if(!p){ this.$message.warning('请点击模型表面'); return }
+      const tag=({vertex:'端点',edge:'棱边',center:'面中心',face:'面上点'})[p.kind]||'';
+      const tool=this.measureTool;
+      if(tool==='distance' || tool==='angle'){
+        this.draftPts.push(p.local); this.draftWorld.push(p.world);
+        const need=tool==='angle'?3:2;
+        if(this.draftPts.length<need){
+          this.measureHint='已捕捉'+tag+' · '+(tool==='angle'?'再选 '+(need-this.draftPts.length)+' 个点（第二点为顶点）':'再选 1 个点完成距离');
+          return;
+        }
+        if(tool==='distance') this.commitDistance();
+        else this.commitAngle();
+      } else if(tool==='point' || tool==='modelpoint'){
+        this.commitPoint(p, tool==='modelpoint');
+      } else { // area / points / modelpoints / path：连续点选，双击或“完成”结束
+        this.draftPts.push(p.local); this.draftWorld.push(p.world);
+        this.measureHint='已捕捉'+tag+' · 已选 '+this.draftPts.length+' 点 · 双击或点「完成」结束';
+      }
+    },
+    /* 把草稿点/端点标记交给测量结果接管：草稿清空但不能 dispose（节点还要显示在图上） */
+    ownDraft(){
+      const marks=this._draftMarks||[];
+      this._draftMarks=[]; this.draftPts=[]; this.draftWorld=[]; this.shiftAlign='';
+      return marks;
+    },
+    /* 距离：真实距离 + 水平/垂直分量 + 屏幕标注（尺寸界线 + 箭头 + 中点数值） */
+    commitDistance(){
+      const a=this.draftPts[0], b=this.draftPts[1], dist=a.distanceTo(b);
+      const dx=b.x-a.x, dy=b.y-a.y, dz=b.z-a.z;
+      const hv={ h:Math.sqrt(dx*dx+dz*dz), v:dy };
+      const wa=this.draftWorld[0].clone(), wb=this.draftWorld[1].clone();
+      this.ownDraft();
+      this.addMeasure({ kind:'点-点-距离', dist, text:dist.toFixed(3)+' mm',
+        detail:'水平 '+hv.h.toFixed(2)+' / 垂直 '+hv.v.toFixed(2)+' mm', hv, pts:[wa,wb] });
+      this.measureHint='';
+    },
+    /* 角度：三点，第二点为顶点 */
+    commitAngle(){
+      const [a,b,c]=this.draftPts;
+      const v1=a.clone().sub(b), v2=c.clone().sub(b);
+      let ang=0;
+      if(v1.length()>1e-9 && v2.length()>1e-9) ang=THREE.MathUtils.radToDeg(v1.angleTo(v2));
+      const pts=this.draftWorld.map(p=>p.clone());
+      this.ownDraft();
+      this.addMeasure({ kind:'三点角度', dist:ang, text:ang.toFixed(2)+'°', detail:'角度（第二点为顶点）', pts });
+      this.measureHint='';
+    },
+    /* 单点坐标：global=世界坐标，model=模型原始 mm */
+    commitPoint(p, isModel){
+      const v=isModel?p.local:p.world;
+      const text='('+v.x.toFixed(1)+', '+v.y.toFixed(1)+', '+v.z.toFixed(1)+')';
+      this.ownDraft();
+      this.addMeasure({ kind:isModel?'模型坐标':'全局坐标', dist:0, text,
+        detail:isModel?'模型坐标 mm':'全局坐标', pts:[p.world.clone()] });
+    },
+    /* 3D 线段已不再使用：标注统一由 SVG 屏幕层绘制，这里保留空实现兼容调用点 */
+    makeLine(){ return null },
+    addMeasure(m){
+      m.tool=m.tool||this.measureTool; m.pts=m.pts||null;
+      m.sp=null; m.sx=null; m.sy=null; m.xt=null; m.ar=null;
+      this.measures.push(m); this.$message.success('测量：'+m.text)
+    },
+    /* 完成连续点选（区域/多点/路径） */
+    finishDraft(){
+      const n=this.draftPts.length;
+      if(n<2){ this.$message.warning('请至少选择 2 个点'); return }
+      const tool=this.measureTool;
+      if(tool==='area'){
+        // 空间多边形面积：按顶点顺序用叉积求和（投影到最佳拟合平面）
+        const pts=this.draftPts, c=new THREE.Vector3();
+        pts.forEach(p=>c.add(p)); c.multiplyScalar(1/n);
+        let sum=new THREE.Vector3();
+        for(let i=0;i<n;i++){ const a=pts[i].clone().sub(c), b=pts[(i+1)%n].clone().sub(c); sum.add(a.cross(b)) }
+        const area=sum.length()/2;
+        const worlds=this.draftWorld.map(p=>p.clone());
+        this.addMeasure({ kind:'区域面积', dist:area, text:area.toFixed(1)+' mm²', detail:'区域面积（'+n+' 点）',
+          pts:worlds, closed:true });
+      } else if(tool==='path'){
+        let len=0; for(let i=1;i<n;i++) len+=this.draftPts[i].distanceTo(this.draftPts[i-1]);
+        this.addMeasure({ kind:'路径长度', dist:len, text:len.toFixed(3)+' mm', detail:'路径长度（'+n+' 点）',
+          pts:this.draftWorld.map(p=>p.clone()) });
+      } else { // points / modelpoints
+        const isModel=tool==='modelpoints';
+        const worlds=this.draftWorld.map(p=>p.clone());
+        const locals=this.draftPts.map(p=>p.clone());
+        locals.forEach((p,i)=>{
+          const v=isModel?p:worlds[i];
+          this.addMeasure({ kind:'点坐标', dist:0, text:'('+v.x.toFixed(1)+', '+v.y.toFixed(1)+', '+v.z.toFixed(1)+')',
+            detail:'点 '+(i+1), pts:[worlds[i]] });
+        });
+      }
+      this.resetMeasureDraft();
+    },
+    _centroid(pts){
+      const c=new THREE.Vector3(); if(!pts||!pts.length) return c;
+      pts.forEach(p=>c.add(p)); return c.multiplyScalar(1/pts.length);
+    },
+    /* ---------- 屏幕空间标注（SVG） ---------- */
+    ptsStr(list){
+      if(!list||!list.length) return '';
+      let s='';
+      for(let i=0;i<list.length;i++) s+=(i?' ':'')+list[i].x.toFixed(1)+','+list[i].y.toFixed(1);
+      return s;
+    },
+    /* 端点刻度线：过端点、垂直于测量方向（工程图尺寸界线），两侧不等长以便辨认 */
+    tickMarks(p, other){
+      let dx=other.x-p.x, dy=other.y-p.y; const L=Math.hypot(dx,dy)||1; dx/=L; dy/=L;
+      const nx=-dy, ny=dx, A=14, B=8;
+      return [p.x-nx*A, p.y-ny*A, p.x+nx*B, p.y+ny*B];
+    },
+    /* 两端箭头（三角面）：默认指向内侧；线段太短时朝外，避免两个箭头叠在一起 */
+    arrowMarks(a, b){
+      let dx=b.x-a.x, dy=b.y-a.y; const L=Math.hypot(dx,dy)||1; dx/=L; dy/=L;
+      const AL=11, AW=3.8, flip=L<30;
+      const mk=(p,ux,uy)=>{
+        const bx=p.x+ux*AL, by=p.y+uy*AL;
+        return p.x.toFixed(1)+','+p.y.toFixed(1)+' '
+          +(bx-uy*AW).toFixed(1)+','+(by+ux*AW).toFixed(1)+' '
+          +(bx+uy*AW).toFixed(1)+','+(by-ux*AW).toFixed(1);
+      };
+      return flip ? [mk(a,-dx,-dy), mk(b,dx,dy)] : [mk(a,dx,dy), mk(b,-dx,-dy)];
+    },
+    /* 每帧把测量点 / 草稿 / 悬停点投影到屏幕，算好标注几何。
+       只有坐标真的变化才写回，避免 60fps 无谓的响应式渲染。 */
+    updateAnno(camera, vp){
+      const W=vp.clientWidth||1, H=vp.clientHeight||1;
+      const prj=v=>{ const p=v.clone().project(camera); return { x:(p.x+1)*0.5*W, y:(1-p.y)*0.5*H } };
+      const near=(a,b)=>a&&b&&Math.abs(a.x-b.x)<0.5&&Math.abs(a.y-b.y)<0.5;
+
+      this.measures.forEach(m=>{
+        if(!m.pts || !m.pts.length) return;
+        const src = m.closed ? m.pts.concat([m.pts[0]]) : m.pts;
+        const sp=src.map(prj);
+        let dirty=!m.sp || m.sp.length!==sp.length;
+        if(!dirty){ for(let i=0;i<sp.length;i++){ if(!near(m.sp[i],sp[i])){ dirty=true; break } } }
+        if(!dirty) return;
+        m.sp=sp;
+        if(m.tool==='distance' && sp.length===2){
+          m.ar=this.arrowMarks(sp[0], sp[1]);
+          m.xt=[this.tickMarks(sp[0],sp[1]), this.tickMarks(sp[1],sp[0])];
+        } else {
+          m.ar=null;
+          const xt=[];
+          sp.forEach(p=>{ xt.push([p.x-4,p.y,p.x+4,p.y]); xt.push([p.x,p.y-4,p.x,p.y+4]) });
+          m.xt=xt;
+        }
+        let cx=0, cy=0; sp.forEach(p=>{ cx+=p.x; cy+=p.y });
+        m.sx=cx/sp.length; m.sy=cy/sp.length;
+      });
+
+      // 草稿点（虚线连线）
+      const ds=this.draftWorld.map(prj);
+      let dDirty=ds.length!==this.draftSp.length;
+      if(!dDirty){ for(let i=0;i<ds.length;i++){ if(!near(ds[i],this.draftSp[i])){ dDirty=true; break } } }
+      if(dDirty) this.draftSp=ds;
+
+      // 起点 → 当前捕捉点 的实时预览 + 距离数值
+      let pv=null;
+      if(this._hoverWorld && this.draftSp.length===1 && (this.measureTool==='distance'||this.measureTool==='angle')){
+        pv=[this.draftSp[0], prj(this._hoverWorld)];
+      }
+      if(pv){
+        if(!this.previewSp || !near(pv[0],this.previewSp[0]) || !near(pv[1],this.previewSp[1])) this.previewSp=pv;
+        const d=this._hoverLocal ? this.draftPts[0].distanceTo(this._hoverLocal) : 0;
+        this.previewText=d.toFixed(3)+' mm';
+        this.previewPx={ x:(pv[0].x+pv[1].x)/2, y:(pv[0].y+pv[1].y)/2 };
+      } else if(this.previewSp){ this.previewSp=null; this.previewText=''; this.previewPx=null }
+
+      // 悬停捕捉标记：蓝色小十字 + 类型，命中棱边时整条高亮
+      if(this._hoverWorld){
+        const hp=prj(this._hoverWorld);
+        if(!near(hp,this.hoverSp)) this.hoverSp=hp;
+        const lbl=({vertex:'端点',edge:'棱边',center:'面中心',face:''})[this._hoverKind]||'';
+        if(lbl!==this.hoverKindLabel) this.hoverKindLabel=lbl;
+        this.hoverEdgeSp=this._hoverEdge?[prj(this._hoverEdge[0]), prj(this._hoverEdge[1])]:null;
+      } else {
+        if(this.hoverSp) this.hoverSp=null;
+        if(this.hoverEdgeSp) this.hoverEdgeSp=null;
+        if(this.hoverKindLabel) this.hoverKindLabel='';
+      }
+    },
+    /* 再次测量：清空当前结果重来 */
+    remeasure(){ this.clearMeasures(); this.measureHint=this.defaultMeasureHint },
+    /* 只清除当前测量工具产生的结果（面板「工具名 / 清除」） */
+    clearByTool(){
+      for(let i=this.measures.length-1;i>=0;i--){
+        if((this.measures[i].tool||this.measureTool)===this.measureTool) this.removeMeasure(i);
+      }
+      this.resetMeasureDraft();
+    },
+    resetMeasureDraft(){
+      (this._draftMarks||[]).forEach(m=>{ this._scene.remove(m); m.geometry.dispose(); m.material.dispose() });
+      this._draftMarks=[]; this.draftPts=[]; this.draftWorld=[]; this.measureHint=this.defaultMeasureHint;
+    },
+    hoverMeasure(e){
+      // 捕捉要跑一次 raycast + 全量棱边投影（40 万面模型约 25ms），按 26ms 节流，避免拖动鼠标时掉帧
+      const now=performance.now();
+      if(!e.shiftKey && this._lastHover && now-this._lastHover<26 && this._hoverWorld) return;
+      this._lastHover=now;
+      // Shift 对齐提示：与前一点比较，判断是水平还是垂直方向约束
+      if(e.shiftKey && this.draftWorld.length){
+        const prev=this.draftWorld[this.draftWorld.length-1], cur=this.raycast(e);
+        if(cur){
+          const dx=Math.abs(cur.x-prev.x), dy=Math.abs(cur.y-prev.y), dz=Math.abs(cur.z-prev.z);
+          this.shiftAlign = dy >= (dx+dz) ? 'v' : 'h';
+        }
+      } else this.shiftAlign='';
+      // 捕捉预览与点击共用同一套吸附逻辑：看到什么就选到什么
+      const p=this.measurePointAt(e);
+      if(p){ this._hoverWorld=p.world; this._hoverLocal=p.local; this._hoverKind=p.kind; this._hoverEdge=p.edge||null }
+      else { this._hoverWorld=null; this._hoverLocal=null; this._hoverKind=''; this._hoverEdge=null }
+    },
+    /* 端点标记已改由 SVG 屏幕层绘制（尺寸界线/十字），不再往 3D 场景塞球体和方块 */
+    drawMarker(){},
+    clearMeasureDraft(){
+      this._first=null; this.draftPts=[]; this.draftWorld=[]; this.shiftAlign='';
+      (this._draftMarks||[]).forEach(m=>{ this._scene.remove(m); m.geometry.dispose(); m.material.dispose() });
+      this._draftMarks=[];
+      if(this._hoverMark){ this._scene.remove(this._hoverMark); this._hoverMark.geometry.dispose(); this._hoverMark.material.dispose(); this._hoverMark=null }
+    },
+    /* 移除一条测量：线段 + 端点标记一起从场景删掉 */
+    _disposeMeasure(m){
+      if(!m) return;
+      if(m.line){ this._scene.remove(m.line); m.line.geometry.dispose(); m.line.material.dispose() }
+      (m.marks||[]).forEach(k=>{ this._scene.remove(k); k.geometry.dispose(); k.material.dispose() });
+      if(m.marker && m.marker.isObject3D){ this._scene.remove(m.marker); m.marker.geometry.dispose(); m.marker.material.dispose() }
+    },
+    removeMeasure(i){
+      const m=this.measures[i]; if(!m)return;
+      this._disposeMeasure(m);
+      this.measures.splice(i,1);
+    },
+    clearMeasures(){
+      this.measures.forEach(m=>this._disposeMeasure(m));
+      this.measures=[]; this.clearMeasureDraft(); this.measureHint=this.defaultMeasureHint;
+    },
+    applyCam(camera){
+      const p = new THREE.Vector3().setFromSpherical(this._sph).add(this._target);
+      // 正上方俯视(phi≈0)/正下方仰视(phi≈π)时视线与默认 up(+Y) 平行，lookAt 会退化，
+      // 临时换一个 up 轴，保证 TOP/BOTTOM 是正视图而不是歪的
+      const eps = 1e-3;
+      if(this._sph.phi < eps) camera.up.set(0,0,-1);
+      else if(this._sph.phi > Math.PI-eps) camera.up.set(0,0,1);
+      else camera.up.set(0,1,0);
+      camera.position.copy(p); camera.lookAt(this._target);
+      // 相机落到地平线以下（看模型底部）时隐藏地板栅格，否则栅格线会横在模型前面；
+      // 正好平视(phi=π/2)时栅格也是纯侧视的一条线，一并隐藏
+      if(this._grid) this._grid.visible = this.gridOn && this._sph.phi < Math.PI/2 - 0.005;
+      // ViewCube 姿态用数据驱动（不要命令式写内联样式，否则 Vue 复用节点时会把样式带到别的元素上）
+      // 球坐标是弧度：phi 从 +Y 轴量（0=顶, π=底），theta 绕 Y 轴。
+      // CSS 立方体无旋转时 front(+Z) 朝观察者；rotateX(phi°-90) 让顶面按仰角露出，
+      // rotateY(-theta°) 让 right 面转到右前。必须先把弧度换成角度，旧代码把弧度当角度算出 5012°。
+      const phiDeg = this._sph.phi * 180 / Math.PI;
+      const thetaDeg = this._sph.theta * 180 / Math.PI;
+      this.cubeT = `rotateX(${(phiDeg-90).toFixed(2)}deg) rotateY(${(-thetaDeg).toFixed(2)}deg)`;
+    },
+    /* 拖动任意一条棱的蓝色柄：
+       - 位移 < 4px 视为单击 → 切到该两面平分视角
+       - 竖棱/进深棱：横向拖动绕竖轴(Y)转（改方位角）
+       - 横棱：纵向拖动绕横轴(X)转（改仰角） */
+    startEdgeDrag(e, edge){
+      const startX=e.clientX, startY=e.clientY;
+      const t0=this._sph.theta, p0=this._sph.phi, r=this._sph.radius;
+      const vert = (edge.axis!=='h');
+      let moved=false;
+      const move=ev=>{
+        if(!moved && Math.abs(ev.clientX-startX)+Math.abs(ev.clientY-startY)>4) moved=true;
+        if(!moved) return;
+        if(vert){
+          this._sph.set(r, p0, t0-(ev.clientX-startX)*0.012);
+        } else {
+          const ph = p0 - (ev.clientY-startY)*0.012;
+          this._sph.set(r, Math.max(0.02, Math.min(Math.PI-0.02, ph)), t0);
+        }
+        this._target.set(0,0,0); this.applyCam(this._camera);
+      };
+      const up=()=>{
+        window.removeEventListener('mousemove',move); window.removeEventListener('mouseup',up);
+        if(!moved) this.snapEdge(edge.faces, edge.label);
+      };
+      window.addEventListener('mousemove',move); window.addEventListener('mouseup',up);
+    },
+    cycleShade(){ this.shadeMode=(this.shadeMode+1)%3;
+      (this._meshes||[]).forEach(o=>{
+        if(o.isMesh && o.material){ o.material.wireframe = this.shadeMode===0 }
+      });
+      if(this._wire) this._wire.visible = this.shadeMode!==2;
+      if(this._mesh && this._mesh.material){ this._mesh.material.opacity = 1; this._mesh.material.transparent = false } },
+    toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
+    fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
+    resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
+    isoView(){ this._sph.set(this._home.r||95, 0.9553, Math.PI/4); this.applyCam(this._camera) },
+    snap(dir){
+      const R=this._home.r||95, PI=Math.PI;
+      // phi 是从 +Y 轴量的极角：0=正上方俯视（TOP），π=正下方仰视（BOTTOM）。
+      // 四个侧面必须精确 phi=π/2（与模型同高、视线水平），否则会带一点俯角，看着"不是正视图"。
+      // TOP/BOTTOM 用 0 / π 的精确值，applyCam 里会给相机换 up 轴避免 lookAt 退化。
+      const map={ front:[R,PI/2,0], back:[R,PI/2,PI], top:[R,0,0], bottom:[R,PI,0],
+                  right:[R,PI/2,PI/2], left:[R,PI/2,-PI/2] };
+      const [r,phi,theta]=map[dir]||map.front;
+      this._sph.set(r,phi,theta); this._target.set(0,0,0); this.applyCam(this._camera) },
+    /* 两面交界面（棱）视角：把两个面的法线取平均，得到 45° 平分方向。
+       例：FRONT(+Z)+RIGHT(+X) → 视线方向 (1,0,1)/√2 → phi=90°, theta=45°，
+       此时两个面在画面里各占一半，能同时看清交线处的细节。 */
+    snapEdge(faces, label){
+      const SPH={ front:[Math.PI/2,0], back:[Math.PI/2,Math.PI], right:[Math.PI/2,Math.PI/2],
+                  left:[Math.PI/2,-Math.PI/2], top:[0.0001,0], bottom:[Math.PI-0.0001,0] };
+      const vec=f=>{ const s=SPH[f]||SPH.front; return [Math.sin(s[0])*Math.sin(s[1]), Math.cos(s[0]), Math.sin(s[0])*Math.cos(s[1])] };
+      const [a,b]=(faces&&faces.length===2?faces:['front','right']).map(vec);
+      let x=a[0]+b[0], y=a[1]+b[1], z=a[2]+b[2];
+      const len=Math.hypot(x,y,z)||1;
+      const phi=Math.acos(Math.max(-1,Math.min(1,y/len)));
+      const theta=Math.atan2(x,z);
+      const R=this._sph.radius||this._home.r||95;
+      this._sph.set(R, phi, theta); this._target.set(0,0,0); this.applyCam(this._camera);
+      this.$message({ message:'两面视角：'+(label||(faces||[]).join(' + ')), type:'info', duration:1600 });
+    },
+    /* 真实快照：
+       - WIRE：Alias 通道，直接把 three.js 中的 Alias 真实网格渲染成 PNG（不走 eDrawings）
+       - 其它专有格式：调用后台用本机 eDrawings 渲染真实几何
+       silent=true 时用于默认自动加载：不弹提示、失败静默退回代理几何 */
+    loadRealSnap(refresh, silent){
+      if(this.snapLoading) return;
+      if(this.ext()==='wire'){ this.loadAliasSnap(refresh, silent); return; }
+      this.snapLoading=true;
+      const tok=localStorage.getItem('orange_token')||'';
+      const url=`/api/asset-server/asset/${this.asset.id}/snapshot${refresh?'?refresh=1':''}`;
+      fetch(url,{headers:{Authorization:'Bearer '+tok}})
+        .then(async r=>{
+          if(!r.ok){
+            let msg='渲染失败';
+            try{ const j=await r.json(); msg=j.error||msg }catch(e){}
+            throw new Error(msg);
+          }
+          return r.blob();
+        })
+        .then(b=>{
+          if(this.realSnap) URL.revokeObjectURL(this.realSnap);
+          this.realSnap=URL.createObjectURL(b);
+          if(!silent) this.$message.success('已生成 eDrawings 真实渲染快照');
+        })
+        .catch(e=>{
+          if(silent){
+            // 默认加载失败：保留代理几何，仅在格式标签提示，避免打断
+            this.formatTag=(FORMAT_LABEL[this.ext()]||'专有 CAD')+' · 代理预览';
+          } else {
+            this.$message({type:'error',duration:6000,message:e.message||'渲染失败'});
+          }
+        })
+        .finally(()=>{ this.snapLoading=false });
+    },
+    /* WIRE 真实快照：把已加载的 Alias 真实网格从 WebGL canvas 导出为 PNG。
+       若 Alias 网格尚未就绪，先等待/触发转换，完成后自动出图。 */
+    loadAliasSnap(refresh, silent){
+      if(this.snapLoading) return;
+      this.snapLoading=true;
+      const grab=()=>{
+        // 深灰不透明背景渲染一帧，避免透明 PNG 在浅灰浮层上看不清白色模型
+        const r=this._renderer, sc=this._scene, cam=this._camera;
+        if(!r||!cam){ this.snapLoading=false; return; }
+        const prevBg=sc.background;
+        sc.background=new THREE.Color(0x2b2d31);
+        try{ r.render(sc,cam); }catch(e){}
+        let dataUrl=null;
+        try{ dataUrl=r.domElement.toDataURL('image/png'); }catch(e){}
+        sc.background=prevBg;
+        try{ r.render(sc,cam); }catch(e){}
+        if(dataUrl){
+          if(this.realSnap && this.realSnap.indexOf('blob:')===0) URL.revokeObjectURL(this.realSnap);
+          this.realSnap=dataUrl;
+          if(!silent) this.$message.success('已生成 Alias 真实渲染快照');
+        } else if(!silent){
+          this.$message({type:'error',message:'Alias 快照导出失败，请确认浏览器已启用 WebGL'});
+        }
+        this.snapLoading=false;
+      };
+      if(this.meshState==='ready' && this._mesh){ grab(); return; }
+      // silent 兜底来自真实网格转换失败：此时已无可用网格，静默返回，避免与 loadRealMesh 互相递归
+      if(silent){ this.snapLoading=false; return; }
+      // 用户主动点击：网格未就绪则触发 Alias 转换，然后轮询等待
+      if(this.meshState==='idle'||this.meshState==='failed') this.loadRealMesh(false, true);
+      let tries=0;
+      const wait=()=>{
+        if(this.meshState==='ready' && this._mesh){ grab(); return; }
+        if(this.meshState==='failed'){
+          this.snapLoading=false;
+          if(!silent) this.$message({type:'error',message:'Alias 几何转换失败，无法生成快照'});
+          return;
+        }
+        if(++tries>360){ this.snapLoading=false;
+          if(!silent) this.$message({type:'error',message:'Alias 几何转换超时'}); return; }
+        this._aliasSnapTimer=setTimeout(wait,500);
+      };
+      wait();
+    },
+    /* ===== 真实网格：eDrawings 把专有格式转成 STL，three.js 实时渲染（可旋转/缩放/测量/分析） ===== */
+    loadRealMesh(refresh, silent){
+      if(this.meshState==='converting') return;
+      const tok=localStorage.getItem('orange_token')||'';
+      const url=`/api/asset-server/asset/${this.asset.id}/mesh${refresh?'?refresh=1':''}`;
+      this.meshState='converting';
+      fetch(url,{headers:{Authorization:'Bearer '+tok}})
+        .then(async r=>{
+          if(r.status===200){
+            const buf=await r.arrayBuffer();
+            if(this.applyMeshBuffer(buf)){ this.meshState='ready'; this.isProxy=false; }
+            else { this.meshState='failed'; }
+            return;
+          }
+          if(r.status===202){ this.pollMesh(tok,0); return; }
+          let msg='转换失败';
+          try{ const j=await r.json(); msg=j.msg||j.error||msg }catch(e){}
+          throw new Error(msg);
+        })
+        .catch(e=>{
+          this.meshState='failed';
+          if(!silent) this.$message({type:'warning',duration:6000,message:'真实几何转换失败：'+(e.message||e)});
+          this.loadRealSnap(false,true);   // 兜底：静态快照
+        });
+    },
+    pollMesh(tok, tries){
+      if(tries>150){ this.meshState='failed'; this.loadRealSnap(false,true); return; }
+      clearTimeout(this._meshTimer);
+      this._meshTimer=setTimeout(()=>{
+        fetch(`/api/asset-server/asset/${this.asset.id}/mesh`,{headers:{Authorization:'Bearer '+tok}})
+          .then(async r=>{
+            if(r.status===200){
+              const buf=await r.arrayBuffer();
+              if(this.applyMeshBuffer(buf)){ this.meshState='ready'; this.isProxy=false; }
+              else this.pollMesh(tok,tries+1);
+              return;
+            }
+            if(r.status===202){ this.pollMesh(tok,tries+1); return; }
+            let msg='转换失败'; try{const j=await r.json();msg=j.msg||msg}catch(e){}
+            throw new Error(msg);
+          })
+          .catch(()=>{ this.meshState='failed'; this.loadRealSnap(false,true); });
+      },2500);
+    },
+    _disposeObj(o){
+      try{
+        o.traverse(c=>{
+          if(c.geometry) c.geometry.dispose();
+          if(c.material){ (Array.isArray(c.material)?c.material:[c.material]).forEach(m=>m&&m.dispose&&m.dispose()); }
+        });
+      }catch(e){}
+    },
+    /* 把 STL 二进制解析成 three.js 网格替换掉代理几何 */
+    applyMeshBuffer(buf){
+      try{
+        let geo=new STLLoader().parse(buf);
+        // eDrawings 导出沿用 CATIA 的 Z 轴向上；three.js 是 Y 轴向上，转 -90° 让模型“立起来”
+        geo.rotateX(-Math.PI/2);
+        // STL 是非索引几何，直接 computeVertexNormals 得到面法线（每个三角面一个明暗块=flat）。
+        // 先按顶点位置合并再算法线得到平滑法线（smooth shading），消除“全是三角形”的观感。
+        try{
+          if(geo.attributes.normal) geo.deleteAttribute('normal');
+          geo = mergeVertices(geo, 1e-4);
+          geo.computeVertexNormals();
+        }catch(e){ console.warn('[CadViewer] smooth failed, fallback:',e); geo.computeVertexNormals() }
+        const tris=(geo.index ? geo.index.count : (geo.attributes.position && geo.attributes.position.count)) / 3 || 0;
+        if(!tris) return false;
+        // 清空旧内容（代理几何/旧网格）
+        [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
+        const mesh=new THREE.Mesh(geo, this.stdMat());
+        // 阈值提高到 32°：只保留明显锐边，曲面上的细分三角边不再显示
+        const wire=new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32),
+          new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
+        mesh.userData.wire=wire; mesh.add(wire);
+        this._group.add(mesh); this._wire=wire;
+        this._meshes=[mesh]; this._mesh=mesh;
+        this.meshTri=tris;
+        const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
+        this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面）';
+        this.isProxy=false; this.loading=false;
+        this.collectMeshes(mesh);   // 触发分析计算
+        this.fitReal(mesh);
+        if(this.realSnap){ URL.revokeObjectURL(this.realSnap); this.realSnap=null; }
+        return true;
+      }catch(e){ console.error('[CadViewer] mesh parse fail:', e); return false; }
+    },
+    download(){ const a=this.asset;
+      fetch(this.fileUrl(a)).then(r=>r.blob()).then(b=>{ const url=URL.createObjectURL(b);
+        const el=document.createElement('a'); el.href=url; el.download=a.name; el.click();
+        URL.revokeObjectURL(url); this.$message.success('已开始下载 '+a.name) }).catch(()=>this.$message.error('下载失败')) }
+  }
+}
+</script>
+
+<style scoped>
+.cad-viewer{position:fixed;inset:0;z-index:3000;background:#232326;display:flex;flex-direction:column;color:#d5d8dc;font-size:12px}
+.cv-top{display:flex;justify-content:space-between;align-items:center;background:#1a1a1c;padding:8px 14px}
+.cv-title{font-size:13px;font-weight:600}
+.cv-title i{cursor:pointer;margin-right:10px;color:#9aa0a8}
+.cv-top-actions{display:flex;gap:8px}
+.cv-cloud-btn,.cv-dl-btn{background:#2e3033;border:1px solid #3a3d41;color:#d5d8dc;padding:5px 12px;border-radius:3px;cursor:pointer;font-size:12px}
+.cv-dl-btn{background:#2e9d6e;border-color:#2e9d6e;color:#fff;font-weight:600}
+.cv-menus{display:flex;gap:2px;background:#1a1a1c;padding:0 8px;border-bottom:1px solid #2c2e31;position:relative}
+.cv-menu{padding:7px 14px;cursor:pointer;color:#c5c9cf;border-bottom:2px solid transparent}
+.cv-menu:first-child{border-bottom-color:#35b57f;color:#fff}
+.cv-menu em{font-style:normal;color:#7a8088;font-size:10px;margin-left:4px}
+.cv-menu:hover{background:#2c2e31}
+.cv-menu.on{color:#fff;border-bottom-color:#ff5a5a}
+.cv-select-pop{position:absolute;top:100%;left:64px;z-index:40;background:#26272b;border:1px solid #3a3c42;border-radius:8px;padding:12px 12px 6px;box-shadow:0 12px 30px rgba(0,0,0,.5);width:246px}
+.sp-row{display:flex;gap:6px}
+.sp-item{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:9px 4px 7px;background:#1f2024;border:1px solid #34363c;border-radius:6px;color:#aeb3bb;cursor:pointer;transition:.15s}
+.sp-item i{font-size:17px;color:#8f959d}
+.sp-item div{font-size:12px}
+.sp-item em{font-style:normal;font-size:10px;color:#6b7078}
+.sp-item:hover{border-color:#4a4d55;color:#e6e9ee}
+.sp-item.on{background:#1c3329;border-color:#35b57f;color:#5fe0a4}
+.sp-item.on i{color:#35b57f}
+.sp-item.on em{color:#3f9e77}
+.sp-foot{text-align:center;color:#7a8088;font-size:11px;padding:8px 0 4px}
+.cv-tools{display:flex;gap:6px;background:#26282b;padding:8px 12px;border-bottom:1px solid #2c2e31}
+.cv-tool{background:transparent;border:none;color:#c5c9cf;cursor:pointer;padding:6px 10px;border-radius:4px;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:64px;line-height:1.2}
+.cv-tool i{font-size:18px;margin-bottom:2px}
+.cv-tool .hint{font-size:10px;color:#7a8088}
+.cv-tool:hover{background:#313438}
+.cv-tool.on{background:#2e4a3d}
+.cv-tool.active-green{background:#2e9d6e;color:#fff;border-radius:4px}
+.cv-tool.active-green .hint{color:#cfeee0}
+.caret{font-size:9px;margin-left:3px}
+.cv-viewport{flex:1;position:relative;overflow:hidden;cursor:grab;
+  background:radial-gradient(ellipse 78% 82% at 50% 44%,#76757f 0%,#67666f 42%,#54535c 74%,#43434b 100%)}
+.cv-viewport:active{cursor:grabbing}
+.cv-hints{position:absolute;left:14px;top:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:8px 12px;font-size:11px;color:#c5c9cf;line-height:1.9;pointer-events:none}
+.cv-hints b{color:#9aa0a8;font-weight:400}
+.cv-format{position:absolute;left:14px;bottom:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:5px 10px;font-size:11px;color:#9fe3c4;pointer-events:none}
+.cv-sel-tip{position:absolute;right:14px;bottom:14px;background:rgba(28,51,41,.92);border:1px solid #35b57f;border-radius:4px;padding:5px 10px;font-size:11px;color:#5fe0a4;pointer-events:none}
+.cv-sel-tip i{margin-right:5px}
+.cv-cube-wrap{position:absolute;right:22px;top:22px;width:74px;height:74px;pointer-events:none}
+.cv-axis{position:absolute;left:-26px;top:46px;width:1px;height:1px;pointer-events:none}
+.cv-axis i{position:absolute;left:0;bottom:0;width:2px;border-radius:1px;transform-origin:0 100%}
+.cv-axis i::after{content:'';position:absolute;left:-3px;top:-6px;border:4px solid transparent;border-bottom:7px solid currentColor}
+.cv-axis .ax-z{height:50px;background:#3b6ff5;color:#3b6ff5;transform:rotate(0deg)}
+.cv-axis .ax-x{height:44px;background:#e8543f;color:#e8543f;transform:rotate(122deg)}
+.cv-axis .ax-y{height:36px;background:#38b56b;color:#38b56b;transform:rotate(-58deg)}
+.cv-cube{width:44px;height:44px;margin:15px;position:relative;transform-style:preserve-3d;transform:rotateX(-25deg) rotateY(30deg);pointer-events:auto;transition:transform .3s}
+/* 立方体：44px 见方，深度同为 44（translateZ 22），六个面必须居中对齐，
+   否则面从左上角起算、绕中心旋转后会歪斜（旧实现就是面没居中） */
+.cf{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;background:#f2f4f7;border:1px solid #9aa0aa;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;color:#454b54;cursor:pointer;user-select:none;box-shadow:inset 0 0 0 3px rgba(255,255,255,.55)}
+.cf:hover{background:#35b57f;color:#fff}
+.cf.front{transform:translateZ(22px)}
+.cf.back{transform:rotateY(180deg) translateZ(22px)}
+.cf.right{transform:rotateY(90deg) translateZ(22px)}
+.cf.left{transform:rotateY(-90deg) translateZ(22px)}
+.cf.top{transform:rotateX(90deg) translateZ(22px)}
+.cf.bottom{transform:rotateX(-90deg) translateZ(22px)}
+/* 每条棱（两面交界面）都挂一根蓝色旋转柄：12×44px 半透明圆柱，
+   位置/朝向由 edgeStyle() 内联给出（竖棱竖放、横棱横放、进深棱转 90°）。
+   外扩 0.6px 避免与面共面 z-fighting */
+.cbar{position:absolute;left:50%;top:50%;width:8px;height:44px;margin:-22px 0 0 -4px;border-radius:4px;
+      background:linear-gradient(90deg,rgba(130,175,235,.5),rgba(170,205,248,.95) 42%,rgba(120,165,230,.45));
+      border:1px solid rgba(85,135,205,.6);cursor:ew-resize;
+      box-shadow:0 0 5px rgba(70,120,190,.35);transition:background .15s,box-shadow .15s}
+.cbar:hover{background:linear-gradient(90deg,rgba(90,150,230,.6),rgba(190,218,252,.98) 45%,rgba(90,150,230,.6));
+      box-shadow:0 0 8px rgba(70,130,205,.7)}
+.bar-h{cursor:ns-resize}
+/* 专有 CAD 解析等待态（不渲染占位零件） */
+.cv-mesh-banner{position:absolute;left:50%;top:16px;transform:translateX(-50%);z-index:20;width:460px;max-width:78%;background:rgba(23,26,32,.94);border:1px solid #35b57f;border-radius:6px;padding:10px 14px 11px;font-size:12px;color:#c8f2de;line-height:1.5;box-shadow:0 6px 22px rgba(0,0,0,.35)}
+.cv-mesh-banner .mb-row{display:flex;align-items:center;gap:7px;font-size:12px}
+.cv-mesh-banner .mb-row i{color:#35b57f;animation:cv-spin 1s linear infinite;display:inline-block}
+.cv-mesh-banner .mb-row b{font-weight:600;color:#eaf7f1}
+.cv-mesh-banner .mb-row em{font-style:normal;margin-left:auto;font-size:10.5px;color:#7fb79d;font-variant-numeric:tabular-nums}
+.mb-prog{position:relative;height:2px;margin:9px 0 7px;border-radius:2px;background:#2b333a;overflow:hidden}
+.mb-prog b{position:absolute;top:0;left:-40%;width:40%;height:100%;background:linear-gradient(90deg,rgba(53,181,127,0),#35b57f);animation:mb-run 1.6s ease-in-out infinite}
+@keyframes mb-run{0%{left:-40%}100%{left:100%}}
+.cv-mesh-banner .mb-sub{font-size:10.5px;color:#8fab9f;line-height:1.6}
+.cv-mesh-banner.err{border-color:#8a5a3a;color:#f0d9c8}
+.cv-mesh-banner.err .mb-row i{color:#ff9d5c;animation:none}
+.cv-mesh-banner.err .mb-row b{color:#ffe9d8}
+.mb-acts{display:flex;gap:8px;margin-top:9px}
+.mb-btn{background:#2b2e33;border:1px solid #3d4147;color:#c9ced6;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:11px}
+.mb-btn:hover{border-color:#4d525a;color:#fff}
+.mb-btn.primary{background:#2e9d6e;border-color:#2e9d6e;color:#fff;font-weight:600}
+.mb-btn.primary:hover{background:#35b57f}
+@keyframes cv-spin{to{transform:rotate(360deg)}}
+@keyframes cv-spin{to{transform:rotate(360deg)}}
+.cv-measure-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+/* 标注层：SVG 直接在屏幕像素坐标里画尺寸界线 / 箭头 / 捕捉十字 */
+.cv-anno{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.cv-anno .hv-kind{fill:#2f6cf0;font-family:monospace;font-size:10px;font-weight:600}
+.cv-measure-label{position:absolute;transform:translate(-50%,-50%);color:#12a85a;font-family:monospace;font-size:11.5px;font-weight:600;white-space:nowrap;
+      text-shadow:0 0 3px #fff,0 0 7px rgba(255,255,255,.85),0 1px 2px rgba(255,255,255,.9)}
+.cv-measure-label.preview{color:#0f9d55;opacity:.92}
+.cv-measure-label em{font-style:normal;font-size:9px;opacity:.85}
+.cv-measure-panel{position:absolute;right:16px;top:16px;width:246px;background:rgba(24,26,29,.95);border:1px solid #35383c;border-radius:5px;color:#d5d8dc;overflow:hidden;box-shadow:0 8px 26px rgba(0,0,0,.35)}
+.cmp-bar{display:flex;justify-content:space-between;align-items:center;padding:8px 12px 2px;font-size:11px;color:#9aa0a8}
+.cmp-link{cursor:pointer;color:#8f959d;font-size:10.5px}
+.cmp-link:hover{color:#fff}
+.cmp-link.warn:hover{color:#ff8a8a}
+.cmp-sub{display:flex;justify-content:space-between;align-items:center;padding:3px 12px 8px;font-size:10.5px;color:#757b83;border-bottom:1px solid #303236}
+.cmp-fields{padding:9px 12px 4px;display:flex;flex-direction:column;gap:7px}
+.cmp-fields label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:#9aa0a8}
+.cmp-fields select{background:#26292d;border:1px solid #45494f;color:#d5d8dc;border-radius:3px;padding:4px 6px;font-size:11px;outline:none;cursor:pointer}
+.cmp-fields select:focus{border-color:#35b57f}
+.cmp-tip em{display:inline-block;margin-left:6px;padding:1px 5px;background:#35b57f;color:#fff;border-radius:3px;font-style:normal;font-size:9px}
+.cmp-hv{display:flex;gap:10px;padding:6px 12px;font-size:10px;color:#8a8f98;border-bottom:1px solid #33363a}
+.cmp-hv b{color:#ffd166;font-family:monospace;font-weight:600}
+.cmp-head{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border-bottom:1px solid #3a3d41;font-size:12px}
+.cmp-head b{font-weight:600}
+.cmp-close{cursor:pointer;color:#9aa0a8;font-size:11px}
+.cmp-close:hover{color:#ff5a5a}
+.cmp-tip{font-size:10px;color:#8a8f98;padding:8px 12px;line-height:1.5;border-bottom:1px solid #33363a}
+.cmp-list{max-height:220px;overflow-y:auto}
+/* 结果行：黄条高亮 + 黄色等宽数值（对齐参考站测量结果样式） */
+.cmp-item{display:flex;align-items:center;gap:8px;padding:7px 12px 7px 10px;font-size:11px;border-bottom:1px solid #2c2f33;border-left:2px solid transparent}
+.cmp-item.act{border-left-color:#ffd166;background:rgba(255,209,102,.055)}
+.ci-kind{color:#c3c8ce;white-space:nowrap}
+.ci-val{margin-left:auto;font-family:monospace;font-size:11.5px;color:#ffd166;white-space:nowrap;letter-spacing:.2px}
+.ci-del{color:#5f666e;font-size:12px;cursor:pointer;opacity:0;flex-shrink:0}
+.cmp-item:hover .ci-del{opacity:1}
+.ci-del:hover{color:#ff5a5a}
+.cmp-empty{text-align:center;color:#6a7078;font-size:11px;padding:16px 0}
+.cmp-foot{display:flex;justify-content:space-between;padding:7px 12px;font-size:10px;color:#8a8f98;border-top:1px solid #3a3d41}
+.cmp-foot span:first-child{cursor:pointer;color:#ff8a8a}
+.cmp-foot span:first-child:hover{color:#ff5a5a}
+.cv-analysis-panel{position:absolute;right:16px;top:16px;width:258px;background:rgba(28,30,33,.94);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden}
+.an-body{max-height:calc(100vh - 190px);overflow-y:auto}
+.an-group{padding:9px 12px;border-bottom:1px solid #303236}
+.an-gt{font-size:10px;color:#35b57f;margin-bottom:6px;font-weight:600}
+.an-row{display:flex;justify-content:space-between;align-items:center;padding:3px 0;font-size:11px;color:#9aa0a8}
+.an-row b{color:#e4e6ea;font-weight:600}
+.an-mono{font-family:monospace;font-size:10px}
+.an-note{font-size:10px;color:#767c85;line-height:1.5;padding:9px 12px}
+.an-note i{margin-right:4px}
+.an-export{display:block;width:calc(100% - 24px);margin:0 12px 12px;background:#2e9d6e;border:none;color:#fff;padding:8px 0;border-radius:3px;cursor:pointer;font-size:11px;font-weight:600}
+.an-export:hover{background:#35b57f}
+.cv-loading{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#e8eaee}
+/* eDrawings 真实快照浮层（白色主题） */
+.cv-snap{position:absolute;inset:0;background:#f4f5f7;display:flex;flex-direction:column;z-index:20}
+.cv-snap-bar{display:flex;align-items:center;gap:8px;padding:7px 12px;background:#fff;border-bottom:1px solid #e8eaee;color:#2b3138;font-size:12px}
+.cv-snap-sub{color:#8a9098;font-size:11px}
+.cv-snap-acts{margin-left:auto;display:flex;gap:12px;font-size:14px;color:#8a9098}
+.cv-snap-acts i{cursor:pointer}
+.cv-snap-acts i:hover{color:#26a174}
+.cv-snap img{flex:1;min-height:0;width:100%;object-fit:contain;background:#eceff2}
+.cv-snap-load{flex:1;display:flex;align-items:center;justify-content:center;color:#8a9098;font-size:12px}
+</style>

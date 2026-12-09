@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+"""asset-service (8101)：素材、文件夹、元数据、分享，使用对象存储抽象层。"""
+import sys, os, json, uuid, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from typing import Optional
+from fastapi import FastAPI, HTTPException, Depends, Header, Body, UploadFile, File, Query
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from shared import common as C
+from shared.storage import get_storage, LOCAL_ROOT
+
+app = FastAPI(title="Orange asset-service", version="1.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+storage = get_storage()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,parent_id INTEGER DEFAULT 0,color TEXT,created_at TEXT);
+CREATE TABLE IF NOT EXISTS assets(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,folder_id INTEGER DEFAULT 0,object_key TEXT NOT NULL,
+ file_type TEXT,size INTEGER,tags TEXT DEFAULT '[]',uploader TEXT,description TEXT DEFAULT '',created_at TEXT);
+CREATE TABLE IF NOT EXISTS metadata_schemas(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,field_key TEXT,field_type TEXT,required INTEGER DEFAULT 0,options TEXT DEFAULT '[]',enabled INTEGER DEFAULT 1,created_at TEXT);
+CREATE TABLE IF NOT EXISTS shares(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,asset_id INTEGER,code TEXT,permission TEXT,expires_at TEXT,password TEXT,views INTEGER DEFAULT 0,status TEXT,created_by TEXT,created_at TEXT);
+"""
+
+def init():
+    c=C.conn("asset_service"); c.executescript(SCHEMA)
+    if c.execute("SELECT COUNT(*) FROM folders").fetchone()[0]==0:
+        for n,col in [("概念设计","#6366F1"),("角色资产","#EC4899"),("场景渲染","#14B8A6"),("UI 素材","#F59E0B"),("视频片段","#8B5CF6"),("声音素材","#3B82F6")]:
+            c.execute("INSERT INTO folders(name,parent_id,color,created_at) VALUES(?,0,?,?)",(n,col,C.now()))
+    if c.execute("SELECT COUNT(*) FROM assets").fetchone()[0]==0:
+        # 用存储抽象层生成演示缩略图对象
+        for i,(name,ft,tags) in enumerate([
+            ("霓虹都市_概念图","image",["概念","赛博朋克"]),("机械臂_设定稿","image",["角色","机械"]),
+            ("废弃工厂_场景","image",["场景","写实"]),("HUD界面_组件","image",["UI","科技"]),
+            ("角色三视图","image",["角色","三视图"]),("晨雾森林","image",["场景","自然"]),
+            ("宣传片_粗剪","video",["视频","宣传"]),("环境音_城市","audio",["音频","环境音"])],1):
+            key = ""
+            if ft=="image":
+                svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#{["1b2a4a","3a1c71","232526","1d2b64","42275a","134e5e"][i-1]}"/><stop offset="1" stop-color="#5ac2f0"/></linearGradient></defs><rect width="800" height="600" fill="url(#g)"/><circle cx="520" cy="220" r="160" fill="#fff" opacity=".16"/><text x="40" y="550" font-size="32" fill="#fff" font-family="sans-serif">{name}</text></svg>'
+                r=storage.put(svg.encode(),".svg"); key=r["key"]
+            else:
+                r=storage.put(b"demo-media-placeholder", ".mp4" if ft=="video" else ".wav"); key=r["key"]
+            c.execute("INSERT INTO assets(name,folder_id,object_key,file_type,size,tags,uploader,description,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                      (name,(i-1)%6+1,key,ft,r["size"],json.dumps(tags,ensure_ascii=False),"沈知远","演示素材",C.now()))
+    if c.execute("SELECT COUNT(*) FROM metadata_schemas").fetchone()[0]==0:
+        for n,k,t,req,opt in [("项目名称","project_name","text",1,"[]"),("应用平台","platform","select",1,'["PC","移动端","主机"]'),("素材等级","asset_level","select",0,'["S","A","B"]'),("版权归属","copyright","text",0,"[]")]:
+            c.execute("INSERT INTO metadata_schemas(name,field_key,field_type,required,options,enabled,created_at) VALUES(?,?,?,?,?,1,?)",(n,k,t,req,opt,C.now()))
+    if c.execute("SELECT COUNT(*) FROM shares").fetchone()[0]==0:
+        for aid,perm,views,by in [(1,"view",23,"沈知远"),(2,"download",8,"沈知远"),(3,"edit",15,"李娜")]:
+            c.execute("INSERT INTO shares(asset_id,code,permission,expires_at,password,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                      (aid,f"SC-{uuid.uuid4().hex[:8].upper()}",perm,"2026-12-31 23:59:59","","active",by,C.now()))
+    c.commit(); c.close()
+init()
+
+def auth(authorization=Header(None), token: str = None):
+    # 图片 <img src> 无法带 Header，兼容 ?token= 传递（仿预签名 URL 思路）
+    auth = authorization or (f"Bearer {token}" if token else None)
+    if not auth or not auth.startswith("Bearer "): raise HTTPException(401,"未登录")
+    try: return C.decode_token(auth.split(" ",1)[1])
+    except Exception: raise HTTPException(401,"登录已失效")
+
+def _log(user: dict, action: str, target: str = ""):
+    """操作日志统一写入 user_service 库的 action_logs 表。"""
+    try:
+        lc = C.conn("user_service"); C.log_action(lc, user, action, target); lc.commit(); lc.close()
+    except Exception:
+        pass
+
+@app.get("/api/asset-server/folders")
+def folders(u=Depends(auth)):
+    c=C.conn("asset_service"); rows=c.execute("SELECT * FROM folders ORDER BY id").fetchall(); c.close(); return [dict(r) for r in rows]
+
+@app.post("/api/asset-server/folders")
+def add_folder(data:dict=Body(...),u=Depends(auth)):
+    c=C.conn("asset_service"); c.execute("INSERT INTO folders(name,parent_id,color,created_at) VALUES(?,?,?,?)",(data.get("name"),0,data.get("color","#6366F1"),C.now())); c.commit(); c.close(); return {"ok":True}
+
+@app.get("/api/asset-server/asset/list")
+def assets(folder_id:Optional[int]=None,search:str="",u=Depends(auth)):
+    c=C.conn("asset_service")
+    sql="SELECT * FROM assets WHERE 1=1"; p=[]
+    if folder_id is not None: sql+=" AND folder_id=?"; p.append(folder_id)
+    if search: sql+=" AND name LIKE ?"; p.append(f"%{search}%")
+    rows=c.execute(sql+" ORDER BY created_at DESC",p).fetchall(); c.close()
+    out=[]
+    for r in rows:
+        d=dict(r); d["tags"]=json.loads(d["tags"] or "[]"); out.append(d)
+    return out
+
+@app.post("/api/asset-server/asset/upload")
+async def upload(files:list[UploadFile]=File(...),folder_id:int=0,u=Depends(auth)):
+    c=C.conn("asset_service"); n=0
+    for f in files:
+        data=await f.read(); ext=os.path.splitext(f.filename or "")[1].lower()
+        r=storage.put(data,ext)
+        low=ext.lstrip(".")
+        ft="image" if low in ("png","jpg","jpeg","gif","webp","svg") else ("video" if low in ("mp4","mov","webm") else ("audio" if low in ("mp3","wav") else ("document" if low in ("pdf","doc","docx","txt") else "other")))
+        if low in ("stl","obj","gltf","glb","ply","fbx","wire"): ft="model"
+        if low in ("catpart","catproduct","catshape","prt"): ft="catpart"
+        c.execute("INSERT INTO assets(name,folder_id,object_key,file_type,size,tags,uploader,description,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (os.path.splitext(f.filename or "untitled")[0],folder_id,r["key"],ft,r["size"],"[]",u.get("dname") or u.get("uname",""),"",C.now())); n+=1
+    c.commit(); c.close(); _log(u,"上传了素材",f.filename or "untitled"); return {"ok":True,"count":n,"backend":type(storage).__name__}
+
+@app.get("/api/asset-server/asset/file")
+def asset_file(key:str,u=Depends(auth)):
+    try: path=storage.get_path(key)
+    except RuntimeError: return JSONResponse({"error":"use presign_download for MinIO"},status_code=400)
+    if not os.path.exists(path): raise HTTPException(404,"对象不存在")
+    return FileResponse(path)
+
+@app.post("/api/asset-server/asset/getPreSignUrl")
+def presign(data:dict=Body(...),u=Depends(auth)):
+    key=data.get("key","")
+    return {"upload":storage.presign_upload(key),"download":storage.presign_download(key),"backend":type(storage).__name__}
+
+# ---------- eDrawings 本地渲染接入（CATPart / CATProduct / WIRE 等专有格式） ----------
+SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "snapshots")
+_SNAP_LOCKS = {}
+
+@app.get("/api/asset-server/asset/{aid}/snapshot")
+def asset_snapshot(aid:int, refresh:int=0, u=Depends(auth)):
+    """用本机 eDrawings 渲染真实几何快照（PNG，带磁盘缓存）。"""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: raise HTTPException(400,"仅本地存储支持 eDrawings 渲染")
+    if not os.path.exists(src): raise HTTPException(404,"源文件不存在")
+
+    # 临时补扩展名（对象键可能已带扩展名）
+    ext=os.path.splitext(row["name"] or "")[1]
+    if ext and not src.lower().endswith(ext.lower()):
+        link=os.path.join(os.path.dirname(src), os.path.splitext(os.path.basename(src))[0]+ext)
+        if not os.path.exists(link):
+            try: os.link(src, link)
+            except Exception:
+                import shutil; shutil.copyfile(src, link)
+        src=link
+
+    os.makedirs(SNAP_DIR, exist_ok=True)
+    out=os.path.abspath(os.path.join(SNAP_DIR, row["object_key"].replace("/","_").replace("\\","_")+".png"))
+    if os.path.exists(out) and not refresh:
+        return FileResponse(out, media_type="image/png", headers={"X-Cache":"hit"})
+
+    import time as _t, threading as _th
+    import edrawings_bridge as EDW
+    key=out
+    _SNAP_LOCKS.setdefault(key, _th.Lock())
+    with _SNAP_LOCKS[key]:
+        if os.path.exists(out) and not refresh:
+            return FileResponse(out, media_type="image/png", headers={"X-Cache":"hit"})
+        try:
+            EDW.capture(src, out, timeout=240)
+        except EDW.EdwError as e:
+            return JSONResponse({"error":str(e),"hint":"请确认本机 eDrawings 可正常启动，且已加入杀毒软件信任区"},status_code=503)
+        except Exception as e:
+            return JSONResponse({"error":"渲染失败：%s"%e},status_code=500)
+    _log(u,"生成了真实渲染快照",row["name"])
+    return FileResponse(out, media_type="image/png", headers={"X-Cache":"miss"})
+
+# ---------- CAD 真实网格（CATPart/WIRE 等 -> STL，供前端 three.js 实时渲染） ----------
+MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "meshes")
+_MESH_JOBS = {}          # aid -> {"status","tri","msg","ts"}
+_MESH_LOCKS = {}         # out_path -> Lock
+
+
+def _mesh_out_path(row):
+    key = (row["object_key"] or "").replace("/", "_").replace("\\", "_")
+    return os.path.abspath(os.path.join(MESH_DIR, key + ".stl"))
+
+
+def _mesh_convert_worker(aid, src, out):
+    """后台线程：子进程执行 eDrawings -> STL，完成后更新任务状态。"""
+    import cad_mesh_bridge as MB
+    job = _MESH_JOBS.setdefault(aid, {})
+    try:
+        ok, msg, tri = MB.convert_to_stl(src, out, timeout=420)
+        job.update(status="ready" if ok else "failed", tri=tri, msg=msg)
+    except Exception as e:
+        job.update(status="failed", tri=-1, msg="转换异常：%r" % e)
+    job["ts"] = time.time()
+
+
+@app.get("/api/asset-server/asset/{aid}/mesh")
+def asset_mesh(aid:int, refresh:int=0, u=Depends(auth)):
+    """返回专有 CAD 格式转换后的真实 STL 网格（供 three.js 实时渲染）。
+    命中缓存直接返回 STL；否则触发后台转换并返回 202 让前端轮询。"""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: raise HTTPException(400,"仅本地存储支持网格转换")
+    if not os.path.exists(src): raise HTTPException(404,"源文件不存在")
+
+    # 补齐扩展名（对象键可能已带）
+    ext=os.path.splitext(row["name"] or "")[1]
+    if ext and not src.lower().endswith(ext.lower()):
+        link=os.path.join(os.path.dirname(src), os.path.splitext(os.path.basename(src))[0]+ext)
+        if not os.path.exists(link):
+            try: os.link(src, link)
+            except Exception:
+                import shutil; shutil.copyfile(src, link)
+        src=link
+
+    os.makedirs(MESH_DIR, exist_ok=True)
+    out=_mesh_out_path(row)
+    import cad_mesh_bridge as MB
+
+    if refresh:
+        try:
+            if os.path.exists(out): os.remove(out)
+        except Exception: pass
+        _MESH_JOBS.pop(aid, None)
+
+    # 已有有效 STL -> 直接返回
+    if os.path.exists(out):
+        n=MB.stl_triangle_count(out)
+        if n>0:
+            return FileResponse(out, media_type="model/stl",
+                                headers={"X-Mesh-Cache":"hit","X-Triangles":str(n)})
+        try: os.remove(out)   # 清掉 0 面的无效残留
+        except Exception: pass
+
+    # 触发/查询后台转换
+    job=_MESH_JOBS.get(aid)
+    if not job or job.get("status") in (None,"failed") and (time.time()-job.get("ts",0))>30:
+        if not job or job.get("status")!="converting":
+            _MESH_JOBS[aid]={"status":"converting","tri":-1,"msg":"已开始转换","ts":time.time()}
+            lock=_MESH_LOCKS.setdefault(out,__import__("threading").Lock())
+            def _go():
+                with lock:
+                    _mesh_convert_worker(aid, src, out)
+            __import__("threading").Thread(target=_go, daemon=True).start()
+            _log(u,"触发真实网格转换",row["name"])
+    job=_MESH_JOBS.get(aid) or {"status":"converting"}
+    if job.get("status")=="ready" and os.path.exists(out):
+        n=job.get("tri") or MB.stl_triangle_count(out)
+        return FileResponse(out, media_type="model/stl",
+                            headers={"X-Mesh-Cache":"miss","X-Triangles":str(n)})
+    if job.get("status")=="failed":
+        return JSONResponse({"status":"failed","msg":job.get("msg","转换失败")},status_code=503)
+    return JSONResponse({"status":"converting","msg":job.get("msg","正在转换真实几何…")},status_code=202)
+
+
+@app.get("/api/asset-server/asset/{aid}/mesh/status")
+def asset_mesh_status(aid:int, u=Depends(auth)):
+    job=_MESH_JOBS.get(aid)
+    if not job: return {"status":"idle"}
+    return {"status":job.get("status"),"triangles":job.get("tri"),"msg":job.get("msg")}
+
+
+@app.post("/api/asset-server/asset/{aid}/open-native")
+def asset_open_native(aid:int, u=Depends(auth)):
+    """在服务器所在机器用 eDrawings 桌面程序打开文件（真实几何）。"""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: raise HTTPException(400,"仅本地存储支持本机打开")
+    if not os.path.exists(src): raise HTTPException(404,"源文件不存在")
+    import edrawings_bridge as EDW
+    try:
+        exe=EDW.open_native(src)
+    except EDW.EdwError as e:
+        return JSONResponse({"error":str(e)},status_code=503)
+    _log(u,"用 eDrawings 打开了",row["name"])
+    return {"ok":True,"exe":exe}
+
+
+@app.put("/api/asset-server/asset/{aid}")
+def update_asset(aid:int,data:dict=Body(...),u=Depends(auth)):
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone()
+    if not row: c.close(); raise HTTPException(404,"素材不存在")
+    c.execute("UPDATE assets SET name=?,folder_id=?,tags=?,description=? WHERE id=?",
+              (data.get("name",row["name"]),data.get("folder_id",row["folder_id"]),
+               json.dumps(data.get("tags",json.loads(row["tags"] or "[]")),ensure_ascii=False),data.get("description",row["description"]),aid))
+    _log(u,"编辑了素材",data.get("name",row["name"])); c.commit(); c.close(); return {"ok":True}
+
+@app.delete("/api/asset-server/asset/{aid}")
+def delete_asset(aid:int,u=Depends(auth)):
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone()
+    if row: storage.delete(row["object_key"]); c.execute("DELETE FROM assets WHERE id=?",(aid,)); _log(u,"删除了素材",row["name"])
+    c.commit(); c.close(); return {"ok":True}
+
+@app.get("/api/asset-server/metadata/schemas")
+def schemas(u=Depends(auth)):
+    c=C.conn("asset_service"); rows=c.execute("SELECT * FROM metadata_schemas ORDER BY id").fetchall(); c.close(); return [dict(r) for r in rows]
+
+@app.post("/api/asset-server/metadata/schemas")
+def add_schema(data:dict=Body(...),u=Depends(auth)):
+    c=C.conn("asset_service"); c.execute("INSERT INTO metadata_schemas(name,field_key,field_type,required,options,enabled,created_at) VALUES(?,?,?,?,?,1,?)",
+        (data.get("name"),data.get("field_key"),data.get("field_type","text"),1 if data.get("required") else 0,json.dumps(data.get("options",[]),ensure_ascii=False),C.now())); c.commit(); c.close(); return {"ok":True}
+
+@app.get("/api/asset-server/shares")
+def shares(u=Depends(auth)):
+    c=C.conn("asset_service"); rows=c.execute("SELECT s.*,a.name AS asset_name FROM shares s LEFT JOIN assets a ON s.asset_id=a.id ORDER BY s.created_at DESC").fetchall(); c.close(); return [dict(r) for r in rows]
+
+@app.post("/api/asset-server/shares")
+def add_share(data:dict=Body(...),u=Depends(auth)):
+    code="SC-"+uuid.uuid4().hex[:8].upper(); c=C.conn("asset_service")
+    c.execute("INSERT INTO shares(asset_id,code,permission,expires_at,password,status,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+              (data.get("asset_id"),code,data.get("permission","view"),data.get("expires_at"),data.get("password",""),"active",u.get("dname") or u.get("uname",""),C.now()))
+    c.commit(); c.close(); _log(u,"创建了分享链接",code); return {"ok":True,"code":code}
+
+@app.delete("/api/asset-server/shares/{sid}")
+def del_share(sid:int,u=Depends(auth)):
+    c=C.conn("asset_service"); c.execute("DELETE FROM shares WHERE id=?",(sid,)); c.commit(); c.close(); return {"ok":True}
+
+@app.get("/health")
+def health(): return {"service":"asset-service","status":"ok","storage":type(storage).__name__}

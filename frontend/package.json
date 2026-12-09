@@ -1,0 +1,35 @@
+{
+  "name": "orange-enterprise",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "webpack serve --mode development --config webpack.config.js",
+    "build": "webpack --mode production --config webpack.config.js"
+  },
+  "dependencies": {
+    "vue": "^2.7.16",
+    "vue-router": "^3.6.5",
+    "vuex": "^3.6.2",
+    "element-ui": "^2.15.14",
+    "echarts": "^5.5.0",
+    "vue-i18n": "^8.28.2",
+    "axios": "^1.7.4",
+    "moment": "^2.30.1",
+    "js-cookie": "^3.0.5",
+    "nprogress": "^0.2.0"
+  },
+  "devDependencies": {
+    "vue-loader": "^15.11.1",
+    "vue-template-compiler": "^2.7.16",
+    "webpack": "^5.94.0",
+    "webpack-cli": "^5.1.4",
+    "webpack-dev-server": "^5.0.4",
+    "html-webpack-plugin": "^5.6.0",
+    "css-loader": "^7.1.2",
+    "style-loader": "^4.0.0",
+    "vue-style-loader": "^4.1.2",
+    "babel-loader": "^9.2.1",
+    "@babel/core": "^7.25.2",
+    "@babel/preset-env": "^7.25.4"
+  }
+}

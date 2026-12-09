@@ -1,0 +1,370 @@
+# -*- coding: utf-8 -*-
+"""CAD 网格桥：把 CAX 专有格式（CATPart / CATProduct / WIRE / SLDPRT 等）
+通过本机 eDrawings（HOOPS 引擎）转换为 STL 三角网格，供前端 three.js 实时渲染。
+
+原理（已实测验证）：
+- eDrawings 的 ActiveX 控件 ``EModelView.EModelViewControl`` 通过 PyQt 的 ``QAxWidget``
+  获得真实窗口宿主后可稳定 ``OpenDoc``（裸 COM 会 0xC0000005 崩溃）。
+- ``Save(path, False, "")`` 走"另存为 STL"流程，二进制 STL 直出。
+  导出时会同步弹出 **"STL 输出选项"** 模态框（确定/取消/格式/二进制/ASCII），
+  必须在**独立线程**里检测并点"确定"，否则主线程阻塞、文件停在 0 字节。
+- 大文件（数百 MB）加载慢，需轮询等待。
+
+架构：Qt 的 QApplication 会阻塞主线程，因此**转换在独立子进程**中执行：
+    python cad_mesh_bridge.py --worker <src> <out.stl>
+上层（FastAPI）用 subprocess 调它，既避免阻塞 uvicorn，也隔离 eDrawings 崩溃风险。
+
+依赖：PyQt5（QAxContainer）、pywin32。仅 Windows。
+"""
+import os
+import sys
+import time
+import struct
+import threading
+import subprocess
+
+IS_WIN = sys.platform.startswith("win")
+CLSID_EDRAWINGS = "{0FEA599D-6369-4811-8D00-E52B8A59C901}"
+
+# eDrawings 可直接打开并导出 STL 的专有格式
+PROPRIETARY_EXTS = {
+    ".catpart", ".catproduct", ".catshape", ".cgr",
+    ".wire", ".sldprt", ".sldasm", ".prt", ".asm",
+    ".x_t", ".x_b", ".igs", ".iges", ".stp", ".step",
+}
+
+
+class EdwMeshError(RuntimeError):
+    pass
+
+
+def is_proprietary(name):
+    return os.path.splitext(name or "")[1].lower() in PROPRIETARY_EXTS
+
+
+def stl_triangle_count(path):
+    """二进制 STL 三角面数；非法返回 -1。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 84:
+            return -1
+        with open(path, "rb") as f:
+            f.read(80)
+            cnt = struct.unpack("<I", f.read(4))[0]
+        if 84 + cnt * 50 == size:
+            return cnt
+        with open(path, "rb") as f:
+            head = f.read(5)
+        if head.lower() == b"solid":
+            with open(path, "r", errors="ignore") as f:
+                return f.read().lower().count("facet normal")
+        return -1
+    except Exception:
+        return -1
+
+
+# --------------------------------------------------------------------------
+# 子进程 worker：真正执行 eDrawings -> STL 转换
+# --------------------------------------------------------------------------
+def _start_dialog_closer(stop_event):
+    """后台线程：检测 eDrawings 导出模态框并点"确定"，让 Save 真正写盘。"""
+    try:
+        import win32gui
+        import win32con
+    except Exception:
+        return None
+
+    def worker():
+        clicked = set()
+        while not stop_event.is_set():
+            try:
+                dialogs = []
+
+                def _cb(h, _):
+                    try:
+                        if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770":
+                            t = win32gui.GetWindowText(h)
+                            if any(k in t for k in ("STL", "输出选项", "另存为", "Save")):
+                                dialogs.append((h, t))
+                    except Exception:
+                        pass
+
+                win32gui.EnumWindows(_cb, None)
+                for h, _title in dialogs:
+                    if h in clicked:
+                        continue
+                    buttons = []
+
+                    def _cb2(bh, _):
+                        try:
+                            if win32gui.IsWindowVisible(bh) and win32gui.GetClassName(bh) == "Button":
+                                buttons.append((bh, win32gui.GetWindowText(bh)))
+                        except Exception:
+                            pass
+
+                    win32gui.EnumChildWindows(h, _cb2, None)
+                    ok_ids = {"确定", "OK", "是(Y)", "是", "保存", "确定(O)"}
+                    for bh, btxt in buttons:
+                        if btxt.replace("&", "").strip() in ok_ids:
+                            try:
+                                win32gui.PostMessage(bh, win32con.BM_CLICK, 0, 0)
+                                clicked.add(h)
+                            except Exception:
+                                pass
+                            break
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    return th
+
+
+def _worker_main(src_path, out_stl, timeout=300):
+    """在独立进程里：OpenDoc -> Save(STL) -> 等写盘 -> 校验。返回退出码。"""
+    from PyQt5.QtWidgets import QApplication, QWidget
+    from PyQt5.QAxContainer import QAxWidget
+    from PyQt5.QtCore import QTimer, QEventLoop
+
+    if os.path.exists(out_stl):
+        try:
+            os.remove(out_stl)
+        except Exception:
+            pass
+
+    app = QApplication.instance() or QApplication(sys.argv[:1] or ["edw"])
+    stop_event = threading.Event()
+    _start_dialog_closer(stop_event)
+
+    state = {"done": False, "ok": False}
+    host = QWidget()
+    host.resize(900, 700)
+    host.setWindowTitle("CAD 网格转换")
+    ax = QAxWidget(host)
+    if not ax.setControl(CLSID_EDRAWINGS):
+        stop_event.set()
+        return 3
+    ax.resize(900, 700)
+    host.show()
+
+    def pump(ms):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec_()
+
+    def _model_ready(ax_):
+        """探测几何是否就绪：多个属性任一为正即认为就绪。"""
+        for meth in ("ConfigurationCount()", "NumberOf3dViews()", "SheetCount()"):
+            try:
+                v = ax_.dynamicCall(meth)
+                if isinstance(v, int) and v > 0:
+                    return True
+            except Exception:
+                pass
+        try:
+            mp = ax_.dynamicCall("MassProperty()")
+            if mp not in (None, "", ()):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _try_save(ax_, out_):
+        """执行一次导出尝试，返回是否得到有效 STL。"""
+        try:
+            if os.path.exists(out_):
+                try:
+                    os.remove(out_)
+                except Exception:
+                    pass
+            ax_.dynamicCall("Save(QString,bool,QString)", out_, False, "")
+        except Exception:
+            return False
+        for _ in range(8):
+            pump(1000)
+            if stl_triangle_count(out_) > 0:
+                return True
+        # 无效（如 0 面）则清掉，避免残留 84 字节空 STL
+        try:
+            if os.path.exists(out_) and stl_triangle_count(out_) <= 0:
+                os.remove(out_)
+        except Exception:
+            pass
+        return False
+
+    def run():
+        try:
+            ax.dynamicCall("OpenDoc(QString,bool,bool,bool,QString)",
+                           src_path, False, True, False, "")
+            # 自适应：边加载边定期试存。小文件几秒出图，大装配体就绪后自动成功。
+            deadline = time.time() + timeout
+            last_try = 0.0
+            while time.time() < deadline:
+                pump(2000)
+                ready = _model_ready(ax)
+                now = time.time()
+                # 就绪后立即试存；未就绪时每 40s 也试一次（加载完成后 Save 会成功）
+                if ready or (now - last_try > 40):
+                    last_try = now
+                    if _try_save(ax, out_stl):
+                        state["ok"] = True
+                        break
+        except Exception as e:
+            print("worker error: %r" % e, file=sys.stderr, flush=True)
+        finally:
+            state["done"] = True
+            try:
+                host.close()
+            except Exception:
+                pass
+            QTimer.singleShot(300, app.quit)
+
+    QTimer.singleShot(500, run)
+    app.exec_()
+    stop_event.set()
+    return 0 if state["ok"] else 1
+
+
+# --------------------------------------------------------------------------
+# Alias WIRE 通道：AlToObj(WIRE->OBJ 三角面) + trimesh 清理离群点 -> STL
+# eDrawings 对 Alias WIRE（纯曲面/线框）导不出实体面，改用 Alias 原生转换器。
+# --------------------------------------------------------------------------
+ALIAS_EXE = None
+ALIAS_SEARCH = [
+    r"C:\Program Files\Autodesk",
+    r"C:\Program Files (x86)\Autodesk",
+]
+
+
+def find_altobj():
+    """定位 Autodesk Alias 的 AlToObj.exe（WiRe -> OBJ 三角网格转换器）。"""
+    global ALIAS_EXE
+    if ALIAS_EXE and os.path.exists(ALIAS_EXE):
+        return ALIAS_EXE
+    env = os.environ.get("ALIAS_ALTOBJ", "")
+    if env and os.path.exists(env):
+        ALIAS_EXE = env
+        return ALIAS_EXE
+    import glob
+    for base in ALIAS_SEARCH:
+        for exe in glob.glob(os.path.join(base, "AliasAutoStudio*", "bin", "AlToObj.exe")):
+            ALIAS_EXE = exe
+            return exe
+    return None
+
+
+def is_alias_wire(name):
+    return os.path.splitext(name or "")[1].lower() in (".wire", ".als")
+
+
+def _alias_worker(src_path, out_stl, tol=0.5):
+    """子进程：AlToObj 把 WIRE 转成带三角面的 OBJ，trimesh 清理离群点后导出 STL。"""
+    import shutil
+    import tempfile
+    import numpy as np
+
+    altobj = find_altobj()
+    if not altobj:
+        print("Alias AlToObj.exe not found; set ALIAS_ALTOBJ env", file=sys.stderr)
+        return 2
+
+    work = tempfile.mkdtemp(prefix="alias_wire_")
+    obj_path = os.path.join(work, "mesh.obj")
+    try:
+        # -u 2 毫米；-t 细分容差（越小面越多，0.5 对本模型约 98 万面）
+        cmd = [altobj, "-i", os.path.abspath(src_path),
+               "-o", obj_path, "-u", "2", "-t", str(tol)]
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True,
+                              encoding="utf-8", errors="ignore", timeout=600)
+        if proc.returncode != 0 or not os.path.exists(obj_path) or os.path.getsize(obj_path) < 100:
+            print("AlToObj failed rc=%s %s" % (proc.returncode, (proc.stderr or "")[-300:]), file=sys.stderr)
+            return 3
+
+        import trimesh
+        mesh = trimesh.load(obj_path, force="mesh", process=False)
+        if not hasattr(mesh, "faces") or len(mesh.faces) == 0:
+            print("AlToObj produced no triangles (NURBS-only OBJ?)", file=sys.stderr)
+            return 4
+
+        # Alias OBJ 常混入 NaN / ±3e38 等脏顶点：按 IQR 过滤离群点
+        v = np.asarray(mesh.vertices, dtype=float)
+        finite = np.isfinite(v).all(axis=1)
+        a = v[finite]
+        if len(a) == 0:
+            print("no finite vertices", file=sys.stderr)
+            return 5
+        q1 = np.percentile(a, 25, axis=0)
+        q3 = np.percentile(a, 75, axis=0)
+        iqr = q3 - q1
+        lo, hi = q1 - 5 * iqr, q3 + 5 * iqr
+        keep = finite & (v >= lo).all(axis=1) & (v <= hi).all(axis=1)
+        mesh.update_vertices(keep)
+        nondeg = mesh.nondegenerate_faces()
+        mesh.update_faces(nondeg)
+        if len(mesh.faces) == 0:
+            print("all faces degenerate after clean", file=sys.stderr)
+            return 6
+
+        mesh.export(out_stl)
+        n = stl_triangle_count(out_stl)
+        print("alias wire -> %d triangles" % n)
+        return 0 if n > 0 else 7
+    except subprocess.TimeoutExpired:
+        print("AlToObj timeout", file=sys.stderr)
+        return 8
+    except Exception as e:
+        print("alias convert error: %r" % e, file=sys.stderr)
+        return 9
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 上层接口：子进程调用封装
+# --------------------------------------------------------------------------
+def convert_to_stl(src_path, out_stl, timeout=300):
+    """把 src_path 转 STL 到 out_stl（子进程执行）。返回 (ok, msg, triangles)。"""
+    if not IS_WIN:
+        return False, "仅 Windows 支持", -1
+    if not os.path.exists(src_path):
+        return False, "源文件不存在", -1
+    if os.path.exists(out_stl):
+        n = stl_triangle_count(out_stl)
+        if n > 0:
+            return True, "cached", n
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_stl)), exist_ok=True)
+    # Alias WIRE 走原生 AlToObj（eDrawings 对纯曲面导不出实体面）
+    worker_flag = "--worker-alias" if is_alias_wire(src_path) else "--worker"
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), worker_flag, src_path, out_stl],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+            timeout=timeout + 90,
+        )
+        err = (proc.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return False, "转换超时", -1
+    except Exception as e:
+        return False, "启动转换进程失败: %r" % e, -1
+
+    n = stl_triangle_count(out_stl)
+    if n > 0:
+        return True, "ok", n
+    return False, ("转换失败 rc=%s %s" % (proc.returncode, err[-300:])).strip(), -1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        sys.exit(_worker_main(sys.argv[2], sys.argv[3],
+                              timeout=int(os.environ.get("CAD_TIMEOUT", "300"))))
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker-alias":
+        tol = float(os.environ.get("ALIAS_TOL", "0.5"))
+        sys.exit(_alias_worker(sys.argv[2], sys.argv[3], tol=tol))
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
+        ok, msg, n = convert_to_stl(sys.argv[2],
+                                    os.path.splitext(sys.argv[2])[0] + "__mesh.stl")
+        print("ok=%s msg=%s triangles=%s" % (ok, msg, n))
+        sys.exit(0 if ok else 1)
+    print("usage: python cad_mesh_bridge.py --worker <src> <out.stl>")

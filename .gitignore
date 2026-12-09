@@ -1,0 +1,30 @@
+# ---- 依赖 ----
+node_modules/
+frontend/node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---- 构建产物 ----
+frontend/dist/
+frontend/.cache/
+
+# ---- 运行时数据（体积大 / 含用户上传与转换缓存，不入库）----
+data/
+!data/.gitkeep
+
+# ---- 日志 ----
+*.log
+*.err.log
+frontend/dev.log
+
+# ---- 本机/敏感配置 ----
+.env
+.env.*
+*.local
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

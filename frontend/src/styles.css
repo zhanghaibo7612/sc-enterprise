@@ -1,0 +1,15 @@
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; padding: 0; }
+body {
+  font-family: Roboto, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  color: #323642;
+  background: #f4f5fa;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; text-decoration: none; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #cfd2e3; border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+.el-card { border-radius: 6px; }
+.el-button--primary { background: #2f8fe0; border-color: #2f8fe0; }
+.el-button--primary:hover { background: #5ac2f0; border-color: #5ac2f0; }
