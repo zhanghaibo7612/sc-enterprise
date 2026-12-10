@@ -198,12 +198,13 @@
 
         <div class="pp-bar">
           <span class="pp-state">{{ partsStateLabel }}</span>
+          <span class="pp-auto" v-if="naming" :title="namingTip">自动识别</span>
           <span class="cmp-link" @click="showAllParts">全部显示</span>
           <span class="cmp-link" @click="hideAllParts">全部隐藏</span>
         </div>
 
         <div class="pp-search">
-          <input v-model="partSearch" placeholder="搜索零件编号（如 12）/ 面数"/>
+          <input v-model="partSearch" placeholder="搜索名称 / 编号 / 面数（如 轮胎、12）"/>
           <span class="cmp-link" v-if="partSearch" @click="partSearch=''">清除</span>
         </div>
 
@@ -279,6 +280,7 @@ export default {
     /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
     partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
     partsBuild:null, matPreset:'white', partColorMode:'auto',
+    /* 服务端返回的自动识别结果摘要 {mode, named, semantic} */ naming:null,
     /* 零件改名：renameKey=正在编辑的行 key，partNameMap=已保存的自定义名（id → 名字） */
     renameKey:'', renameDraft:'', partNameMap:{},
     fragCount:0, fragFaces:0, fragHidden:false, fragColor:null,
@@ -384,6 +386,12 @@ export default {
       return m && m.hv ? m.hv : null;
     },
     /* ---- 零件 / 图层 ---- */
+    namingTip(){
+      const n=this.naming||{};
+      if(n.mode==='vehicle') return '按几何特征自动识别命名：车身主体、四轮（轮胎/轮辋/刹车盘）、侧围车门、灯组、座舱内饰；'
+        + '源文件（Alias WIRE / eDrawings STL）不含零件原名，改名会覆盖识别结果';
+      return '按几何特征自动识别命名：主体/外壳板/钣件/结构件/小件 + 方位；源文件不含零件原名';
+    },
     renamedCount(){
       return this.parts.filter(p=>p.name!==p.base).length;
     },
@@ -1694,6 +1702,7 @@ export default {
       this.fragHidden=false; this.fragColor=null;
       this._partMap={}; this._frag=null; this._isoId=null;
       this.meshTri=meta.tris||0; this._zUp=true;
+      this.naming=meta.naming||null;
       this.partsState='building';
       this.partsBuild={done:0,total:indiv.length+1};
       this.partsCost=meta.cost||0;
@@ -2039,8 +2048,10 @@ export default {
 .pp-chips button:hover{border-color:#4d5158;color:#e6e9ee}
 .pp-chips button.on{background:#1c3329;border-color:#35b57f;color:#5fe0a4}
 .pp-chips button i{width:8px;height:8px;border-radius:2px;display:inline-block}
-.pp-bar{display:flex;align-items:center;gap:10px;padding:6px 12px;border-bottom:1px solid #303236;font-size:10px;color:#8b9199}
-.pp-state{color:#9aa0a8}
+.pp-bar{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid #303236;font-size:10px;color:#8b9199}
+.pp-state{color:#9aa0a8;flex:none}
+.pp-auto{flex:none;font-size:9px;line-height:14px;padding:0 6px;border-radius:8px;cursor:help;
+  color:#7ee2b0;background:#1b2b24;border:1px solid #2f6b52}
 .pp-bar .cmp-link{margin-left:auto;color:#5fa8ff;cursor:pointer}
 .pp-bar .cmp-link + .cmp-link{margin-left:0}
 .pp-search{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #303236}

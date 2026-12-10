@@ -300,25 +300,68 @@ def _names_path(row):
     return base + ".partnames.json"
 
 
+def _parts_centers(row):
+    """当前分件每一块的中心（按 50mm 量化），用作「这个 id 还是不是原来那块」的指纹。"""
+    js, _bn = _parts_paths(row)
+    try:
+        with open(js, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        out = {}
+        for p in meta.get("parts", []):
+            b = p.get("bbox")
+            if not b:
+                continue
+            out[str(p["id"])] = [int(round((b[i] + b[i + 3]) / 100.0)) for i in range(3)]
+        return out
+    except Exception:
+        return None
+
+
 def _read_part_names(row):
-    """读 {零件id(str): 自定义名}。文件缺失/损坏一律当空表，不影响看图。"""
+    """读 {零件id(str): 自定义名}。文件缺失/损坏一律当空表，不影响看图。
+
+    名字是按 id 存的，而 id 只是「同名组内按面积排的名次」。一旦重新细分/换容差重建分件，
+    id 会挪位，旧名字就会挂到别的块上。所以每条名字都带上中心指纹，对不上就丢掉。
+    """
     p = _names_path(row)
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            return {str(k): str(v) for k, v in data.items() if str(v).strip()}
     except Exception:
-        pass
-    return {}
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    centers = _parts_centers(row)
+    out = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            nm = str(v.get("n") or "").strip()
+            c = v.get("c")
+        else:
+            nm, c = str(v).strip(), None     # 旧格式（纯字符串）没有指纹，宁可不用
+        if not nm:
+            continue
+        if centers is None:
+            continue
+        if not c or centers.get(str(k)) != c:
+            continue
+        out[str(k)] = nm
+    return out
 
 
 def _write_part_names(row, names):
+    """names: {id: 名字}。落盘时补上中心指纹；当前分件里不存在的 id 直接丢弃。"""
+    centers = _parts_centers(row) or {}
+    store = {}
+    for pid, nm in names.items():
+        c = centers.get(str(pid))
+        if c:
+            store[str(pid)] = {"n": nm, "c": c}
     p = _names_path(row)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(names, f, ensure_ascii=False, separators=(",", ":"))
+        json.dump(store, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, p)
 
 
@@ -334,7 +377,10 @@ def _ensure_parts(row, stl_out):
         if fresh:
             try:
                 with open(js, "r", encoding="utf-8") as f:
-                    return json.load(f), bn
+                    meta = json.load(f)
+                # version 3 起带自动识别命名 + 语义归组排序；旧缓存直接重算
+                if int(meta.get("version") or 1) >= 5:
+                    return meta, bn
             except Exception:
                 pass
         meta = CP.split_parts(stl_out, js, bn)
@@ -370,12 +416,10 @@ def asset_parts_meta(aid:int, u=Depends(auth)):
     stl_out=_mesh_out_path(row)
     if not os.path.exists(stl_out):
         return JSONResponse({"status":"converting"},status_code=409)
-    js,_=_parts_paths(row)
-    if os.path.exists(js):
-        with open(js, "r", encoding="utf-8") as f:
-            meta=json.load(f)
-    else:
-        meta,_=_ensure_parts(row, stl_out)
+    try:
+        meta,_bn=_ensure_parts(row, stl_out)   # 走同一套缓存/版本校验，避免旧命名残留
+    except Exception as e:
+        return JSONResponse({"status":"failed","msg":"分件失败：%s"%e},status_code=500)
     names=_read_part_names(row)
     if names:
         for p in meta.get("parts",[]):

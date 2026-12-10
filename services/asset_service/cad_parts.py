@@ -140,7 +140,7 @@ def split_parts(stl_path, json_out=None, bin_out=None, decimals=3, verbose=False
             "area": round(area, 3), "vol": round(vol, 3),
             "bbox": [round(v, 3) for v in mn + mx],
         })
-    # 大件在前（UI 顺序），重排 start 字段跟着走
+    # 先按面数排一次（大件在前），只为给命名一个稳定的遍历顺序
     parts.sort(key=lambda p: -p["count"])
     cursor = 0
     for i, p in enumerate(parts):
@@ -149,10 +149,31 @@ def split_parts(stl_path, json_out=None, bin_out=None, decimals=3, verbose=False
         p["start"] = cursor
         cursor += p["count"]
 
+    # 自动识别命名：按几何特征给每个分件起名字（源文件里没有可读名称，见 cad_part_names.py）
+    import cad_part_names as PN
+    naming = PN.auto_names(parts)
+
+    # 再按语义归组排一次：车身 → 四轮 → 覆盖件 → 灯 → 内饰 → 底盘 → 钣件/小件
+    # 零件树因此天然是「总成在前、碎件在后」，不同组之间不会互相穿插
+    rank = {}
+    for i, r in enumerate((PN.ROLE_BODY, PN.ROLE_TIRE, PN.ROLE_RIM, PN.ROLE_BRAKE, PN.ROLE_HUB,
+                           PN.ROLE_SKIN, PN.ROLE_GLASS, PN.ROLE_DOOR, PN.ROLE_SPOILER,
+                           PN.ROLE_LAMP, PN.ROLE_CABIN, PN.ROLE_UNDER,
+                           PN.ROLE_PANEL, PN.ROLE_BRACKET, PN.ROLE_SMALL)):
+        rank[r] = i
+    parts.sort(key=lambda p: (rank.get(p.get("role"), 99), p["name"], -p["area"]))
+    PN.dedupe_names(parts)        # 排序之后再编号，括号序号才跟列表顺序一致
+    cursor = 0
+    for i, p in enumerate(parts):
+        p["id"] = i
+        p["start"] = cursor
+        cursor += p["count"]
+
     meta = {
-        "version": 1,
+        "version": 5,
         "tris": n,
         "parts": parts,
+        "naming": naming,
         "unit": "mm",
         "up": "Z",
         "weld": decimals,
@@ -164,8 +185,9 @@ def split_parts(stl_path, json_out=None, bin_out=None, decimals=3, verbose=False
     if json_out:
         _write_json(json_out, meta)
     if verbose:
-        print("split %s -> %d parts / %d tris in %.2fs"
-              % (os.path.basename(stl_path), len(parts), n, time.time() - t0))
+        print("split %s -> %d parts / %d tris in %.2fs (%s naming: %d semantic)"
+              % (os.path.basename(stl_path), len(parts), n, time.time() - t0,
+                 naming["mode"], naming["semantic"]))
     return meta
 
 
