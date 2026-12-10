@@ -32,7 +32,7 @@
       <div class="tabs">
         <button class="tab" @click="$message('演示环境仅提供登录')">注册</button><span class="sep">|</span>
         <button class="tab active">用户名密码登录</button><span class="sep">|</span>
-        <button class="tab" @click="$message('需企业授权')">第三方登录</button>
+        <button class="tab" @click="$message('请使用企业域账号登录')">域账号登录</button>
       </div>
       <el-form class="form" @submit.native.prevent="doLogin">
         <div class="input-row">
