@@ -36,8 +36,18 @@ import numpy as np
 from cad_parts import read_binary_stl, weld_faces, _find
 
 MAGIC = b"CVM1"
+FORMAT_VERSION = 2       # v2：追加 u32[nTri] 的 CAD 面编号
 DEFAULT_ANGLE = 34.0     # 二面角超过该值视为硬边（度）
 DEFAULT_STITCH = 0.25    # 相邻曲面片视觉缝合半径（mm）
+
+
+def _read_face_groups(stl_path, ntri):
+    """STL 旁边的曲面分组 sidecar（Alias 路径才有）；读不到就返回 None。"""
+    try:
+        from cad_mesh_bridge import read_face_groups
+        return read_face_groups(stl_path, ntri)
+    except Exception:
+        return None
 
 
 def _stitch_normals(normals, pos, groups, tol):
@@ -151,10 +161,21 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     cos = np.einsum("ij,ij->i", fnu[f1], fnu[f2])
     hard = cos < np.cos(np.radians(angle_deg))
 
-    # --- 面级并查集：非硬边相邻面合并为同一平滑组 -------------------------
+    # --- 面级并查集 -------------------------------------------------------
+    # 两种「同属一个 CAD 面」的证据：
+    #   a) 来自同一个 Alias NURBS 曲面（OBJ 的 g 分组，随 STL 一起用 sidecar 传过来）；
+    #   b) 相邻且二面角小于阈值（同一块面板被拆成几个曲面，比如左右对称两半）。
     parent = np.arange(ntri, dtype=np.int32)
     ea = f1[~hard]
     eb = f2[~hard]
+    fgrp = _read_face_groups(stl_path, ntri)
+    if fgrp is not None:
+        # 同一曲面的所有三角面连起来：按 group 排序后相邻两两合并
+        go = np.argsort(fgrp, kind="stable")
+        gs = fgrp[go]
+        same = gs[1:] == gs[:-1]
+        ea = np.concatenate([ea, go[:-1][same]]).astype(np.int64)
+        eb = np.concatenate([eb, go[1:][same]]).astype(np.int64)
     for _ in range(64):
         ra = _find(parent, ea)
         rb = _find(parent, eb)
@@ -165,6 +186,11 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
         nod_hi = np.maximum(ra[m], rb[m])
         parent[nod_hi] = nod_lo
     grp = _find(parent, np.arange(ntri, dtype=np.int32))
+
+    # 每个连通块 = 一个 CAD 面；压成 0..P-1 的连续编号供前端按面拾取
+    _, patch = np.unique(grp, return_inverse=True)
+    patch = patch.reshape(-1).astype(np.uint32)
+    nface = int(patch.max()) + 1 if ntri else 0
 
     # --- 平滑组 × 顶点 -> 新顶点 -----------------------------------------
     key = grp[faces].astype(np.int64) * nv + faces          # (T,3)
@@ -212,23 +238,23 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
         edges = np.zeros(0, dtype=np.uint32)
 
     meta = {
-        "version": 1, "tris": int(ntri), "verts": int(nv2),
-        "edges": int(len(edges) // 2), "angle": angle_deg,
+        "version": FORMAT_VERSION, "tris": int(ntri), "verts": int(nv2),
+        "edges": int(len(edges) // 2), "angle": angle_deg, "faces": nface,
         "stitch": stitch_tol, "stitched": int(stitched),
         "weld": decimals, "unit": "mm", "up": "Z",
         "cost": round(time.time() - t0, 2),
     }
     if verbose:
-        print("prep %s -> %d tris / %d verts / %d edge segs in %.2fs"
-              % (os.path.basename(stl_path), ntri, nv2, len(edges) // 2, time.time() - t0))
-    return meta, new_pos.astype(np.float32), new_nrm, new_idx, edges
+        print("prep %s -> %d tris / %d verts / %d edge segs / %d faces in %.2fs"
+              % (os.path.basename(stl_path), ntri, nv2, len(edges) // 2, nface, time.time() - t0))
+    return meta, new_pos.astype(np.float32), new_nrm, new_idx, edges, patch
 
 
-def write_cvm1(path, meta, pos, nrm, idx, edges):
+def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     raw = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     raw += b" " * ((-len(raw)) % 4)
-    hdr = struct.pack("<4sIIIII", MAGIC, 1, len(pos), len(idx.reshape(-1)),
+    hdr = struct.pack("<4sIIIII", MAGIC, FORMAT_VERSION, len(pos), len(idx.reshape(-1)),
                       len(edges), len(raw))
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -238,15 +264,29 @@ def write_cvm1(path, meta, pos, nrm, idx, edges):
         f.write(np.ascontiguousarray(nrm, dtype="<f4").tobytes())
         f.write(np.ascontiguousarray(idx, dtype="<u4").reshape(-1).tobytes())
         f.write(np.ascontiguousarray(edges, dtype="<u4").tobytes())
+        if patch is not None:
+            f.write(np.ascontiguousarray(patch, dtype="<u4").reshape(-1).tobytes())
     os.replace(tmp, path)
+
+
+def cvm1_version(path):
+    """读 CVM1 头里的版本号；不是 CVM1 或读不到返回 0。"""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(8)
+        if len(h) < 8 or h[:4] != MAGIC:
+            return 0
+        return int(struct.unpack("<I", h[4:8])[0])
+    except Exception:
+        return 0
 
 
 def prep_file(stl_path, out_bin=None, angle_deg=DEFAULT_ANGLE, stitch_tol=DEFAULT_STITCH, verbose=False):
     if out_bin is None:
         out_bin = os.path.splitext(stl_path)[0] + ".mesh.bin"
-    meta, pos, nrm, idx, edges = build_mesh(stl_path, angle_deg=angle_deg,
-                                            stitch_tol=stitch_tol, verbose=verbose)
-    write_cvm1(out_bin, meta, pos, nrm, idx, edges)
+    meta, pos, nrm, idx, edges, patch = build_mesh(stl_path, angle_deg=angle_deg,
+                                                   stitch_tol=stitch_tol, verbose=verbose)
+    write_cvm1(out_bin, meta, pos, nrm, idx, edges, patch)
     return meta, out_bin
 
 

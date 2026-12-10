@@ -678,7 +678,12 @@ export default {
         else if(!this.analysisMode) this.doSelect(e);
       });
       // 测量模式下移动鼠标实时预览；Shift 键用于水平/垂直对齐约束
-      el.addEventListener('mousemove', e=>{ if(this.measureMode && !drag) this.hoverMeasure(e) });
+      el.addEventListener('mousemove', e=>{
+        if(drag) return;
+        if(this.measureMode) this.hoverMeasure(e);
+        else if(this.selectMode==='face' && !this.analysisMode) this.hoverFace(e);
+      });
+      el.addEventListener('mouseleave', ()=>{ this.clearFaceHover() });
       el.addEventListener('dblclick', e=>{ if(this.measureMode && this.draftPts.length>=2){ e.preventDefault(); this.finishDraft() } });
     },
     /* ---- 测量工具 ---- */
@@ -712,7 +717,7 @@ export default {
     },
     /* ---- 选择工具（全部 / 面 / 边 / 点） ---- */
     toggleSelectMenu(){ this.selectMenuOn=!this.selectMenuOn },
-    setSelectMode(m){ this.selectMode=m; this.selectMenuOn=false; this.clearSelection();
+    setSelectMode(m){ this.selectMode=m; this.selectMenuOn=false; this.clearSelection(); this.clearFaceHover();
       const names={all:'全部',face:'面',edge:'边',point:'点'};
       this.selectInfo='选择模式：'+(names[m]||m)+' · 点击模型进行选择';
       this.$message.success('选择模式：'+(names[m]||m)) },
@@ -831,10 +836,71 @@ export default {
       }
       return face;
     },
+    /* 按 CAD 面编号抽出该面的全部三角面，拼成可直接挂到场景的几何（世界坐标）。
+       STL 时代只能选到一个三角形，因为三角面本身没有"面"的概念；
+       CVM1 v2 里每个三角面带曲面 id，这里按 id 聚合就还原出 CAD 的一整块面。 */
+    buildFaceGeometry(pid){
+      const mesh=this._mesh, geo=mesh&&mesh.geometry, pat=this._patch;
+      if(!geo || !pat || !geo.index) return null;
+      const idx=geo.index, pos=geo.attributes.position, n=pat.length;
+      let cnt=0;
+      for(let t=0;t<n;t++) if(pat[t]===pid) cnt++;
+      if(!cnt) return null;
+      const arr=new Float32Array(cnt*9);
+      let o=0, area=0;
+      for(let t=0;t<n;t++){
+        if(pat[t]!==pid) continue;
+        const v=[0,0,0,0,0,0,0,0,0];
+        for(let k=0;k<3;k++){
+          const vi=idx.getX(t*3+k);
+          const x=pos.getX(vi), y=pos.getY(vi), z=pos.getZ(vi);
+          v[k*3]=x; v[k*3+1]=y; v[k*3+2]=z;
+          arr[o++]=x; arr[o++]=y; arr[o++]=z;
+        }
+        const ux=v[3]-v[0], uy=v[4]-v[1], uz=v[5]-v[2];
+        const wx=v[6]-v[0], wy=v[7]-v[1], wz=v[8]-v[2];
+        area+=0.5*Math.hypot(uy*wz-uz*wy, uz*wx-ux*wz, ux*wy-uy*wx);
+      }
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(arr,3));
+      g.applyMatrix4(mesh.matrixWorld);      // 面片跟着模型整体缩放/摆位
+      return { geo:g, tris:cnt, area };
+    },
+    faceHighlightMat(opacity){
+      return new THREE.MeshBasicMaterial({ color:0x62c462, transparent:true, opacity,
+        side:THREE.DoubleSide, depthWrite:false,
+        polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 });
+    },
+    /* 「面」模式下鼠标划过时淡淡预览一下是哪块面，点击才正式选中 */
+    hoverFace(e){
+      if(!this._patch) return;
+      const now=performance.now();
+      if(now-(this._lastFaceHover||0)<90) return;
+      this._lastFaceHover=now;
+      const hit=this.raycastHit(e);
+      if(!hit || hit.object!==this._mesh){ this.clearFaceHover(); return }
+      const pid=this._patch[hit.faceIndex];
+      if(pid===this._hoverPid) return;
+      this.clearFaceHover();
+      this._hoverPid=pid;
+      const fg=this.buildFaceGeometry(pid);
+      if(!fg) return;
+      const m=new THREE.Mesh(fg.geo, this.faceHighlightMat(.24));
+      m.renderOrder=997; this._scene.add(m); this._faceHover=m;
+    },
+    clearFaceHover(){
+      if(this._faceHover){
+        this._scene.remove(this._faceHover);
+        this._faceHover.geometry.dispose(); this._faceHover.material.dispose();
+        this._faceHover=null;
+      }
+      this._hoverPid=-1;
+    },
     doSelect(e){
       this.selectMenuOn=false;
       const hit=this.raycastHit(e);
       this.clearSelection();
+      this.clearFaceHover();
       if(!hit) return;
       const o=hit.object; o.updateMatrixWorld();
       if(this.selectMode==='all'){
@@ -855,6 +921,20 @@ export default {
       const lC=new THREE.Vector3().fromBufferAttribute(pos,f.c);
       const vA=lA.clone().applyMatrix4(mw), vB=lB.clone().applyMatrix4(mw), vC=lC.clone().applyMatrix4(mw);
       if(this.selectMode==='face'){
+        // 有 CAD 面编号时整块曲面高亮（和专业 CAD 查看器一致），没有才退回单三角形
+        const pid=(this._patch && o===this._mesh) ? this._patch[hit.faceIndex] : undefined;
+        if(pid!==undefined){
+          const fg=this.buildFaceGeometry(pid);
+          if(fg){
+            const m=new THREE.Mesh(fg.geo, new THREE.MeshBasicMaterial({
+              color:0x62c462, transparent:true, opacity:.82, side:THREE.DoubleSide,
+              depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 }));
+            m.renderOrder=998; this._scene.add(m); this._selObj=m;
+            const a=fg.area, areaTxt=a>=1e6 ? (a/1e6).toFixed(2)+' m²' : a.toFixed(0)+' mm²';
+            this.selectInfo='已选择曲面 #'+(pid+1)+' · 面积 '+areaTxt+' · '+fg.tris.toLocaleString()+' 三角面';
+            return;
+          }
+        }
         const g=new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.Float32BufferAttribute([vA.x,vA.y,vA.z, vB.x,vB.y,vB.z, vC.x,vC.y,vC.z],3));
         g.computeVertexNormals();
@@ -1394,6 +1474,11 @@ export default {
         const nrm=new Float32Array(buf.slice(off,off+nV*12)); off+=nV*12;
         const idx=new Uint32Array(buf.slice(off,off+nI*4)); off+=nI*4;
         const edg=nE?new Uint32Array(buf.slice(off,off+nE*4)):null;
+        off+=nE*4;
+        // v2：每个三角面属于哪个 CAD 曲面（Alias 曲面分组 + 平滑合并而来），用于按「面」拾取
+        const ver=dv.getUint32(4,true);
+        const nT=nI/3|0;
+        const patch=(ver>=2 && meta.faces && off+nT*4<=buf.byteLength) ? new Uint32Array(buf.slice(off,off+nT*4)) : null;
         const geo=new THREE.BufferGeometry();
         geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
         geo.setAttribute('normal',new THREE.BufferAttribute(nrm,3));
@@ -1410,11 +1495,11 @@ export default {
         }
         const tris=nI/3||meta.tris||0;
         if(!tris) return false;
-        return this._installMesh(geo, wireGeo, tris);
+        return this._installMesh(geo, wireGeo, tris, patch, meta.faces||0);
       }catch(e){ console.warn('[CadViewer] CVM1 parse fail, fallback to STL:',e); return false }
     },
     /* 公共收尾：清场 -> 建 mesh（+ 线框）-> 刷新标签/分析/取景 */
-    _installMesh(geo, wireGeo, tris){
+    _installMesh(geo, wireGeo, tris, patch, nFace){
       [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
       const mesh=new THREE.Mesh(geo, this.partMaterial(null));
       if(wireGeo){
@@ -1425,12 +1510,15 @@ export default {
       }else{ mesh.userData.wire=null; this._wire=null }
       this._group.add(mesh);
       this._meshes=[mesh]; this._mesh=mesh;
+      // CAD 面编号：三角面 index -> 曲面 id，点选时整块曲面高亮（对齐专业 CAD 查看器）
+      this._patch=patch||null; this._faceCount=nFace||0;
       // 换回整件网格时清掉分件状态，避免两套对象同时存在
       this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
       this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
       this.meshTri=tris;
       const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
-      this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面）';
+      this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面'
+        + (this._faceCount?(' / '+this._faceCount.toLocaleString()+' 个曲面'):'')+'）';
       this.isProxy=false; this.loading=false;
       this.collectMeshes(mesh);   // 触发分析计算
       this.fitReal(mesh);

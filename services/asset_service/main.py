@@ -180,13 +180,14 @@ _PREP_LOCKS = {}
 
 
 def _ensure_prepared(row, stl_out):
-    """确保 CVM1 预处理存在且比 STL 新；同步执行（67 万面约 2 秒）。"""
+    """确保 CVM1 预处理存在、比 STL 新、且是当前格式版本；同步执行（67 万面约 2 秒）。"""
     import threading
     import cad_mesh_prep as MP
     out = _prep_out_path(row)
     lock = _PREP_LOCKS.setdefault(out, threading.Lock())
     with lock:
-        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(stl_out):
+        if (os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(stl_out)
+                and MP.cvm1_version(out) == MP.FORMAT_VERSION):
             return out
         MP.prep_file(stl_out, out)
         return out
@@ -195,7 +196,7 @@ def _ensure_prepared(row, stl_out):
 def _purge_mesh_caches(row, stl_out):
     """精度设置变化或缓存损坏时，连同分件/预处理产物一起清掉。"""
     js, bn = _parts_paths(row)
-    for p in (stl_out, stl_out + ".srcinfo", bn, js, _prep_out_path(row)):
+    for p in (stl_out, stl_out + ".srcinfo", stl_out + ".fac.grp", bn, js, _prep_out_path(row)):
         try:
             if os.path.exists(p):
                 os.remove(p)

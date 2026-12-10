@@ -279,6 +279,9 @@ def cache_valid(stl_path, src_path):
     if not os.path.exists(stl_path) or stl_triangle_count(stl_path) <= 0:
         return False
     if is_alias_wire(src_path):
+        # 旧缓存没有曲面分组 sidecar（那时按三角面拾取），必须重转一次
+        if not os.path.exists(stl_path + ".fac.grp"):
+            return False
         try:
             with open(_srcinfo_path(stl_path), "r", encoding="utf-8") as f:
                 first = f.readline().strip()      # 第一行 = 本次请求的容差
@@ -297,8 +300,105 @@ def _write_srcinfo(stl_path, tol_req, tol_used=None):
         pass
 
 
+FGRP_MAGIC = b"FGRP"
+
+
+def parse_obj_with_groups(path):
+    """自己解析 AlToObj 的 OBJ，保留每个三角面来自哪个 NURBS 曲面。
+
+    AlToObj 会为每个 Alias 曲面写一个 `g Obj_fromNurbs#N` 分组——这正好是 CAD 的
+    “面”（B-rep face）语义。用 trimesh 读会丢掉这层信息，只剩一锅三角面，
+    前端只能选到单个三角形。这里返回 (verts, faces, face_group)。
+    """
+    import numpy as np
+
+    vs, fs, gs = [], [], []
+    name2id = {}
+    cur = -1
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            head = line[:2]
+            if head == "v ":
+                p = line.split()
+                vs.append((float(p[1]), float(p[2]), float(p[3])))
+            elif head == "g ":
+                nm = line[2:].strip()
+                gid = name2id.get(nm)
+                if gid is None:
+                    gid = len(name2id)
+                    name2id[nm] = gid
+                cur = gid
+            elif head == "f ":
+                ids = [int(t.split("/")[0]) for t in line.split()[1:]]
+                if len(ids) < 3:
+                    continue
+                nv = len(vs)
+                ids = [i - 1 if i > 0 else nv + i for i in ids]
+                for k in range(1, len(ids) - 1):
+                    fs.append((ids[0], ids[k], ids[k + 1]))
+                    gs.append(cur)
+    if not fs:
+        return None
+    return (np.asarray(vs, dtype=np.float64),
+            np.asarray(fs, dtype=np.int64),
+            np.asarray(gs, dtype=np.int64))
+
+
+def write_binary_stl(path, verts, faces):
+    """写二进制 STL（面法线由顶点算，单位 mm）。"""
+    import numpy as np
+
+    tri = verts[faces]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(n, axis=1)
+    ln[ln == 0] = 1.0
+    n = n / ln[:, None]
+
+    rec = np.zeros((len(faces), 50), dtype=np.uint8)
+    rec[:, 0:12] = n.astype("<f4").view(np.uint8).reshape(-1, 12)
+    rec[:, 12:48] = tri.astype("<f4").view(np.uint8).reshape(-1, 36)
+    hdr = b"binary STL from Alias WIRE (mm)".ljust(80, b" ")
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(hdr)
+        f.write(np.uint32(len(faces)).tobytes())
+        f.write(rec.tobytes())
+    os.replace(tmp, path)
+
+
+def write_face_groups(stl_path, gids):
+    """把「每个三角面属于哪个曲面」写成 STL 旁边的 sidecar，供 cad_mesh_prep 使用。"""
+    import numpy as np
+
+    path = stl_path + ".fac.grp"
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(FGRP_MAGIC)
+        f.write(np.uint32(len(gids)).tobytes())
+        f.write(np.ascontiguousarray(gids, dtype="<u4").tobytes())
+    os.replace(tmp, path)
+
+
+def read_face_groups(stl_path, ntri):
+    """读 sidecar；数量对不上就当作没有（例如 eDrawings 转的 STL）。"""
+    import numpy as np
+
+    path = stl_path + ".fac.grp"
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != FGRP_MAGIC:
+                return None
+            n = int(np.frombuffer(f.read(4), dtype="<u4")[0])
+            if n != ntri:
+                return None
+            arr = np.frombuffer(f.read(n * 4), dtype="<u4")
+            return arr.astype(np.int64) if len(arr) == ntri else None
+    except Exception:
+        return None
+
+
 def _alias_worker(src_path, out_stl, tol=None):
-    """子进程：AlToObj 把 WIRE 转成带三角面的 OBJ，trimesh 清理离群点后导出 STL。"""
+    """子进程：AlToObj 把 WIRE 转成带三角面的 OBJ，清理离群点后导出 STL + 曲面分组。"""
     import math
     import shutil
     import tempfile
@@ -320,7 +420,7 @@ def _alias_worker(src_path, out_stl, tol=None):
     obj_path = os.path.join(work, "mesh.obj")
 
     def _tessellate(t):
-        """跑一次 AlToObj，返回 trimesh 网格；失败返回 None。"""
+        """跑一次 AlToObj，解析 OBJ；失败返回 None。"""
         if os.path.exists(obj_path):
             try:
                 os.remove(obj_path)
@@ -333,27 +433,27 @@ def _alias_worker(src_path, out_stl, tol=None):
         if proc.returncode != 0 or not os.path.exists(obj_path) or os.path.getsize(obj_path) < 100:
             print("AlToObj failed rc=%s %s" % (proc.returncode, (proc.stderr or "")[-300:]), file=sys.stderr)
             return None
-        import trimesh
-        mesh = trimesh.load(obj_path, force="mesh", process=False)
-        if not hasattr(mesh, "faces") or len(mesh.faces) == 0:
+        got = parse_obj_with_groups(obj_path)
+        if got is None or len(got[1]) == 0:
             print("AlToObj produced no triangles (NURBS-only OBJ?)", file=sys.stderr)
             return None
-        return mesh
+        return got
 
     try:
-        mesh = _tessellate(tol_used)
-        if mesh is None:
+        got = _tessellate(tol_used)
+        if got is None:
             return 3
-        if len(mesh.faces) > max_tris:
-            new_tol = round(tol_used * math.sqrt(len(mesh.faces) / float(max_tris)) * 1.05, 4)
+        if len(got[1]) > max_tris:
+            new_tol = round(tol_used * math.sqrt(len(got[1]) / float(max_tris)) * 1.05, 4)
             print("too dense: %d tris > %d, retessellate with tol=%.4f"
-                  % (len(mesh.faces), max_tris, new_tol), file=sys.stderr)
-            mesh2 = _tessellate(new_tol)
-            if mesh2 is not None:
-                mesh, tol_used = mesh2, new_tol
+                  % (len(got[1]), max_tris, new_tol), file=sys.stderr)
+            got2 = _tessellate(new_tol)
+            if got2 is not None:
+                got, tol_used = got2, new_tol
+
+        v, f, g = got
 
         # Alias OBJ 常混入 NaN / ±3e38 等脏顶点：按 IQR 过滤离群点
-        v = np.asarray(mesh.vertices, dtype=float)
         finite = np.isfinite(v).all(axis=1)
         a = v[finite]
         if len(a) == 0:
@@ -363,18 +463,23 @@ def _alias_worker(src_path, out_stl, tol=None):
         q3 = np.percentile(a, 75, axis=0)
         iqr = q3 - q1
         lo, hi = q1 - 5 * iqr, q3 + 5 * iqr
-        keep = finite & (v >= lo).all(axis=1) & (v <= hi).all(axis=1)
-        mesh.update_vertices(keep)
-        nondeg = mesh.nondegenerate_faces()
-        mesh.update_faces(nondeg)
-        if len(mesh.faces) == 0:
+        vgood = finite & (v >= lo).all(axis=1) & (v <= hi).all(axis=1)
+        tri = v[f]
+        area2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        keep = vgood[f].all(axis=1) & (area2 > 1e-12)
+        f = f[keep]
+        g = g[keep]
+        if len(f) == 0:
             print("all faces degenerate after clean", file=sys.stderr)
             return 6
 
-        mesh.export(out_stl)
+        write_binary_stl(out_stl, v, f)
+        # 曲面分组与 STL 面序严格一致：cad_mesh_prep 直接按序号对齐
+        write_face_groups(out_stl, g)
         n = stl_triangle_count(out_stl)
         _write_srcinfo(out_stl, tol_req, tol_used)
-        print("alias wire -> %d triangles (tol %.4f)" % (n, tol_used))
+        print("alias wire -> %d triangles / %d surfaces (tol %.4f)"
+              % (n, len(np.unique(g)), tol_used))
         return 0 if n > 0 else 7
     except subprocess.TimeoutExpired:
         print("AlToObj timeout", file=sys.stderr)
