@@ -242,6 +242,72 @@ def asset_mesh(aid:int, refresh:int=0, u=Depends(auth)):
     return JSONResponse({"status":"converting","msg":job.get("msg","正在转换真实几何…")},status_code=202)
 
 
+# ---------- 分件（连通块拆分）：零件树 / 逐件着色 / 逐件隐藏 ----------
+_PARTS_LOCKS = {}
+
+
+def _parts_paths(row):
+    key = (row["object_key"] or "").replace("/", "_").replace("\\", "_")
+    base = os.path.abspath(os.path.join(MESH_DIR, key))
+    return base + ".parts.json", base + ".parts.bin"
+
+
+def _ensure_parts(row, stl_out):
+    """确保分件产物存在且比 STL 新；同步执行（1.2M 面约 3 秒）。返回 (meta, binpath)。"""
+    js, bn = _parts_paths(row)
+    import threading
+    lock = _PARTS_LOCKS.setdefault(bn, threading.Lock())
+    with lock:
+        fresh = (os.path.exists(bn) and os.path.exists(js)
+                 and os.path.getmtime(bn) >= os.path.getmtime(stl_out))
+        import cad_parts as CP
+        if fresh:
+            try:
+                with open(js, "r", encoding="utf-8") as f:
+                    return json.load(f), bn
+            except Exception:
+                pass
+        meta = CP.split_parts(stl_out, js, bn)
+        return meta, bn
+
+
+@app.get("/api/asset-server/asset/{aid}/parts")
+def asset_parts(aid:int, u=Depends(auth)):
+    """返回分件结果（CVP1 二进制：meta + 按零件排好序的顶点）。
+
+    前端一次下载即可切片构件，便于做零件树、逐件上色、逐件隐藏。
+    STL 还没转换好时返回 409，让前端稍后重试。
+    """
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    stl_out=_mesh_out_path(row)
+    if not os.path.exists(stl_out) or os.path.getsize(stl_out) < 84:
+        return JSONResponse({"status":"converting","msg":"真实网格尚未就绪"},status_code=409)
+    try:
+        meta, bn = _ensure_parts(row, stl_out)
+    except Exception as e:
+        return JSONResponse({"status":"failed","msg":"分件失败：%s"%e},status_code=500)
+    return FileResponse(bn, media_type="application/octet-stream",
+                        headers={"X-Parts":str(len(meta.get("parts",[]))),
+                                 "X-Triangles":str(meta.get("tris",0))})
+
+
+@app.get("/api/asset-server/asset/{aid}/parts/meta")
+def asset_parts_meta(aid:int, u=Depends(auth)):
+    """只返回分件元数据（JSON），供列表/调试，不带顶点。"""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    stl_out=_mesh_out_path(row)
+    if not os.path.exists(stl_out):
+        return JSONResponse({"status":"converting"},status_code=409)
+    js,_=_parts_paths(row)
+    if os.path.exists(js):
+        with open(js, "r", encoding="utf-8") as f:
+            return json.load(f)
+    meta,_=_ensure_parts(row, stl_out)
+    return meta
+
+
 @app.get("/api/asset-server/asset/{aid}/mesh/status")
 def asset_mesh_status(aid:int, u=Depends(auth)):
     job=_MESH_JOBS.get(aid)

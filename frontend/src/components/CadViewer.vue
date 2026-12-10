@@ -31,6 +31,7 @@
     <div class="cv-tools">
       <button class="cv-tool active-green" @click="cycleShade"><i class="el-icon-eleme"></i><div>{{ shadeLabel }}<em class="caret">▾</em></div><span class="hint">显示模式</span></button>
       <button class="cv-tool" @click="fit"><i class="el-icon-full-screen"></i><div>适应窗口</div><span class="hint">F</span></button>
+      <button class="cv-tool" :class="{on:partsMode}" @click="toggleParts"><i class="el-icon-s-grid"></i><div>零件 / 图层</div><span class="hint">{{ parts.length ? partsVisibleCount+' / '+parts.length+' 件' : '分件着色' }}</span></button>
       <button class="cv-tool" @click="resetView"><i class="el-icon-refresh"></i><div>重置视图</div><span class="hint">Home</span></button>
       <button class="cv-tool" :class="{on:viewCubeOn}" @click="viewCubeOn=!viewCubeOn"><i class="el-icon-cube"></i><div>ViewCube</div><span class="hint">视图操作</span></button>
       <button class="cv-tool" :class="{on:gridOn}" @click="toggleGrid"><i class="el-icon-menu"></i><div>栅格地板</div></button>
@@ -175,6 +176,62 @@
         </div>
         <div v-else class="cmp-empty">模型解析中…</div>
       </div>
+      <!-- 零件 / 图层面板：连通块分件树 + 逐件着色/隐藏 + 材质外观 -->
+      <div v-if="partsMode" class="cv-parts-panel">
+        <div class="cmp-head"><b>零件 / 图层</b><span class="cmp-close" @click="toggleParts">收起 ×</span></div>
+
+        <div class="pp-look">
+          <div class="pp-row"><span class="pp-lb">材质</span>
+            <div class="pp-chips">
+              <button v-for="(m,k) in matPresets" :key="k" :class="{on:matPreset===k}" @click="setPreset(k)">
+                <i :style="{background:hx(m.color)}"></i>{{ m.label }}
+              </button>
+            </div>
+          </div>
+          <div class="pp-row"><span class="pp-lb">配色</span>
+            <div class="pp-chips">
+              <button :class="{on:partColorMode==='auto'}" @click="setColorMode('auto')">自动分件色</button>
+              <button :class="{on:partColorMode==='single'}" @click="setColorMode('single')">统一颜色</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pp-bar">
+          <span class="pp-state">{{ partsStateLabel }}</span>
+          <span class="cmp-link" @click="showAllParts">全部显示</span>
+          <span class="cmp-link" @click="hideAllParts">全部隐藏</span>
+        </div>
+
+        <div class="pp-search">
+          <input v-model="partSearch" placeholder="搜索零件编号（如 12）/ 面数"/>
+          <span class="cmp-link" v-if="partSearch" @click="partSearch=''">清除</span>
+        </div>
+
+        <div class="pp-list">
+          <div v-for="r in partRows" :key="r.key" class="pp-item"
+               :class="{off:r.hidden, sel:partSel===r.key}">
+            <i class="pp-eye el-icon-view" :title="r.hidden?'显示':'隐藏'" @click.stop="togglePartRow(r)"></i>
+            <input class="pp-color" type="color" :value="r.colorHex"
+                   :title="'单独上色：'+r.name" @input="setPartColor(r,$event.target.value)"/>
+            <span class="pp-name" :title="r.name+' · 单击隔离 / 双击聚焦'"
+                  @click="selectPartRow(r)" @dblclick="focusPartRow(r)">{{ r.name }}</span>
+            <span class="pp-meta">{{ r.count.toLocaleString() }} 面</span>
+          </div>
+          <div class="pp-empty" v-if="!partRows.length">
+            {{ partsState==='loading' ? '正在读取分件数据…' : (partsState==='failed' ? partsError||'分件失败' : '暂无分件数据') }}
+          </div>
+        </div>
+
+        <div class="pp-prog" v-if="partsBuild">
+          <b :style="{width:(partsBuild.done/Math.max(1,partsBuild.total)*100)+'%'}"></b>
+          <em>正在构件 {{ partsBuild.done }} / {{ partsBuild.total }}</em>
+        </div>
+        <div class="pp-foot">
+          <span class="pf-tip">单击=隔离 · 双击=聚焦 · 色块=单独上色</span>
+          <span class="cmp-link" @click="clearPartColors">清除单件色</span>
+          <span class="cmp-link" @click="loadParts(true)" v-if="partsState!=='loading'">重新拆分</span>
+        </div>
+      </div>
       <div class="cv-loading" v-if="loading">模型解析中…</div>
       <div class="cv-snap" v-if="realSnap || snapLoading">
         <div class="cv-snap-bar">
@@ -193,15 +250,18 @@
 
 <script>
 import * as THREE from 'three'
-import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { mergeVertices, mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 
 const CAT_EXT = ['catpart','catproduct','catshape','prt']
 const PROPRIETARY_EXT = CAT_EXT.concat(['wire'])
 const MODEL_EXT = ['stl','obj','gltf','glb','ply']
+/* 逐条显示的零件上限：超过则其余小件合并成「碎片」一行，保证列表与 draw call 都可控 */
+const MAX_INDIV = 300
 const FORMAT_LABEL = { stl:'STL 实体网格', obj:'OBJ 网格', gltf:'glTF 场景', glb:'glTF 二进制', ply:'PLY 点云/网格',
   wire:'WIRE 线框(Alias 专有)', catpart:'CATPart 专有格式' }
 
@@ -209,7 +269,19 @@ export default {
   name: 'CadViewer',
   props: { asset: Object, fileUrl: Function },
   data(){ return { shadeMode:1, viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
-    shadeLabels:['线框','着色+线框','着色'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
+    shadeLabels:['线框','着色+线框','着色','半透明'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
+    /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
+    partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
+    partsBuild:null, matPreset:'white', partColorMode:'auto',
+    fragCount:0, fragFaces:0, fragHidden:false, fragColor:null,
+    matPresets:{
+      white :{ label:'白模',   color:0xf6f8fb, metalness:.05, roughness:.42, envInt:.55 },
+      matte :{ label:'哑光灰', color:0xb9bec7, metalness:.02, roughness:.85, envInt:.40 },
+      silver:{ label:'金属银', color:0xd8dce3, metalness:.88, roughness:.20, envInt:1.15 },
+      red   :{ label:'车漆红', color:0xc01f2b, metalness:.55, roughness:.26, envInt:1.05 },
+      blue  :{ label:'车漆蓝', color:0x1c4fa6, metalness:.55, roughness:.26, envInt:1.05 },
+      black :{ label:'车漆黑', color:0x1b1e23, metalness:.62, roughness:.30, envInt:1.10 }
+    },
     realSnap:null, snapLoading:false, meshState:'idle', meshTri:0, meshSec:0, cubeT:'',
     /* ViewCube 的 12 条棱 = 两面交界面，每条都挂着同款蓝色旋转柄，
        各自对应一个独立视角（两面法线平分方向）。pos 是棱中心在立方体局部坐标里的位置
@@ -300,6 +372,33 @@ export default {
     lastHV(){
       const m=this.measures[this.measures.length-1];
       return m && m.hv ? m.hv : null;
+    },
+    /* ---- 零件 / 图层 ---- */
+    partsVisibleCount(){
+      const n=this.parts.filter(p=>!p.hidden).length;
+      return n + (this.fragCount && !this.fragHidden ? this.fragCount : 0);
+    },
+    partsStateLabel(){
+      const st=this.partsState;
+      if(st==='loading') return '读取分件数据…';
+      if(st==='building') return '正在构件…';
+      if(st==='failed') return '拆分失败';
+      if(st==='ready') return this.parts.length+(this.fragCount?1:0)+' 项 · '+(this.meshTri||0).toLocaleString()+' 面';
+      return '未拆分';
+    },
+    /* 列表行：前 MAX_INDIV 个零件逐条，其余合并成「碎片」一行（避免上千行拖慢渲染） */
+    partRows(){
+      const rows=this.parts.map(p=>({
+        key:'p'+p.id, kind:'part', id:p.id, name:p.name, count:p.count,
+        hidden:!!p.hidden, colorHex:this.hx(this.effColorHex(p))
+      }));
+      if(this.fragCount){
+        rows.push({ key:'frag', kind:'frag', id:-1, name:'碎片（'+this.fragCount+' 块）',
+          count:this.fragFaces, hidden:!!this.fragHidden, colorHex:this.hx(this.effColorHex(null)) });
+      }
+      const q=(this.partSearch||'').trim();
+      if(!q) return rows;
+      return rows.filter(r=> r.name.indexOf(q)>=0 || String(r.count).indexOf(q)>=0);
     }
   },
   watch:{
@@ -333,6 +432,7 @@ export default {
     }; window.addEventListener('keydown',this._key) },
   beforeDestroy(){ window.removeEventListener('keydown',this._key);
     cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer);
+    if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
     try{ this.clearSelection() }catch(e){}
     if(this._renderer){ this._renderer.dispose(); this._renderer.domElement.remove() } },
   methods:{
@@ -361,9 +461,17 @@ export default {
       renderer.setClearAlpha(0);
       renderer.setSize(W,H); renderer.setPixelRatio(window.devicePixelRatio||1);
       vp.appendChild(renderer.domElement);
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x8e8d99, 1.5));
-      const d = new THREE.DirectionalLight(0xffffff, .95); d.position.set(60,95,45); scene.add(d);
-      const d2 = new THREE.DirectionalLight(0xdfe6ff, .35); d2.position.set(-70,40,-55); scene.add(d2);
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x8e8d99, 1.2));
+      const d = new THREE.DirectionalLight(0xffffff, .8); d.position.set(60,95,45); scene.add(d);
+      const d2 = new THREE.DirectionalLight(0xdfe6ff, .3); d2.position.set(-70,40,-55); scene.add(d2);
+      // 环境反射：金属/车漆没有 envMap 会渲染成死黑，用程序化室内环境生成（不依赖 HDR 文件）。
+      // 注意不能挂到 scene.environment：那样连普通塑料/分件色都会被 IBL 洗白，颜色发灰。
+      // 这里只把贴图交给高 metalness 的材质当 envMap 用。
+      try{
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        this._envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        pmrem.dispose();
+      }catch(e){ console.warn('[CadViewer] env map skipped:', e && e.message) }
       const grid = new THREE.GridHelper(220, 44, 0x6f7480, 0x4e535c); grid.position.y = -8; grid.visible = true; scene.add(grid);
       this._grid = grid;
       const group = new THREE.Group(); scene.add(group); this._group = group;
@@ -481,7 +589,14 @@ export default {
             centroid.addScaledVector(a.add(b).add(c).multiplyScalar(1/3), ar); cw+=ar;
           }
         });
-        const box=new THREE.Box3().setFromObject(this._group);
+        // 包围盒取各网格的几何坐标（模型坐标），不用 setFromObject(group)：
+        // 分件后 group 里套了一层缩放，用世界坐标会把「归一化后的 60 单位」当尺寸。
+        const box=new THREE.Box3();
+        meshes.forEach(m=>{
+          if(!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+          const bb=m.geometry.boundingBox;
+          if(bb && !bb.isEmpty()) box.union(bb);
+        });
         const size=box.getSize(new THREE.Vector3());
         if(cw>0) centroid.multiplyScalar(1/cw);
         // 几何在 applyMeshBuffer 里 rotateX(-90°) 从 CATIA 的 Z 向上转成了 three.js 的 Y 向上：
@@ -625,13 +740,16 @@ export default {
     },
     /* 棱边集合：EdgesGeometry 生成的 LineSegments，每 6 个 float 一条线段（随物体局部坐标） */
     edgeSets(){
-      if(this._edgeSets && this._edgeSets.src===this._meshes) return this._edgeSets.sets;
+      const ver=this._edgeVer||0;
+      if(this._edgeSets && this._edgeSets.src===this._meshes && this._edgeSets.ver===ver) return this._edgeSets.sets;
       const sets=[];
+      const visible=(o)=>{ let v=o.visible, p=o.parent; while(v && p){ v=p.visible; p=p.parent } return !!v };
       (this._meshes||[]).forEach(o=>{
         const pos=o.isLineSegments && o.geometry && o.geometry.attributes.position;
-        if(pos && pos.count>=2) sets.push({ wire:o, arr:pos.array });
+        // 隐藏的零件不参与捕捉，否则会吸附到看不见的棱边
+        if(pos && pos.count>=2 && visible(o)) sets.push({ wire:o, arr:pos.array });
       });
-      this._edgeSets={ src:this._meshes, sets };
+      this._edgeSets={ src:this._meshes, ver, sets };
       return sets;
     },
     /* 在屏幕空间找最近的端点 / 棱边（像素距离，符合视觉直觉）。
@@ -1070,12 +1188,15 @@ export default {
       };
       window.addEventListener('mousemove',move); window.addEventListener('mouseup',up);
     },
-    cycleShade(){ this.shadeMode=(this.shadeMode+1)%3;
+    cycleShade(){ this.shadeMode=(this.shadeMode+1)%4;
       (this._meshes||[]).forEach(o=>{
         if(o.isMesh && o.material){ o.material.wireframe = this.shadeMode===0 }
       });
-      if(this._wire) this._wire.visible = this.shadeMode!==2;
-      if(this._mesh && this._mesh.material){ this._mesh.material.opacity = 1; this._mesh.material.transparent = false } },
+      // 0 线框 / 1 着色+边线 / 2 纯着色 / 3 半透明 —— 只有纯着色时藏边线
+      const hideWire = this.shadeMode===2;
+      (this._wires && this._wires.length ? this._wires : (this._wire?[this._wire]:[]))
+        .forEach(w=>{ if(w) w.visible = !hideWire });
+      this.applyLook(); },
     toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
     fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
     resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
@@ -1253,22 +1374,255 @@ export default {
         if(!tris) return false;
         // 清空旧内容（代理几何/旧网格）
         [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
-        const mesh=new THREE.Mesh(geo, this.stdMat());
+        const mesh=new THREE.Mesh(geo, this.partMaterial(null));
         // 阈值提高到 32°：只保留明显锐边，曲面上的细分三角边不再显示
         const wire=new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32),
           new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
         mesh.userData.wire=wire; mesh.add(wire);
         this._group.add(mesh); this._wire=wire;
         this._meshes=[mesh]; this._mesh=mesh;
+        // 换回整件网格时清掉分件状态，避免两套对象同时存在
+        this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
+        this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
         this.meshTri=tris;
         const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
         this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面）';
         this.isProxy=false; this.loading=false;
         this.collectMeshes(mesh);   // 触发分析计算
         this.fitReal(mesh);
+        this.applyLook();           // 套用当前材质/配色（半透明模式也一并生效）
         if(this.realSnap){ URL.revokeObjectURL(this.realSnap); this.realSnap=null; }
         return true;
       }catch(e){ console.error('[CadViewer] mesh parse fail:', e); return false; }
+    },
+    /* ==================== 零件 / 图层 ==================== */
+    hx(v){ return '#'+('000000'+((v>>>0)&0xffffff).toString(16)).slice(-6) },
+    toggleParts(){
+      this.partsMode=!this.partsMode;
+      if(this.partsMode && this.partsState==='idle') this.loadParts(false);
+    },
+    setPreset(k){ this.matPreset=k; this.applyLook() },
+    setColorMode(m){ this.partColorMode=m; this.applyLook() },
+    /* 零件的最终颜色：手工指定 > 自动分件色 / 统一颜色 */
+    effColorHex(p){
+      const preset=this.matPresets[this.matPreset]||this.matPresets.white;
+      if(p){ if(p.color!=null) return p.color }
+      else if(this.fragColor!=null) return this.fragColor;
+      if(this.partColorMode==='auto' && p) return p.auto;
+      return preset.color;
+    },
+    /* 自动分件色：黄金角取色，相邻零件颜色差异大又不会太艳 */
+    partAutoColor(i){ const c=new THREE.Color(); c.setHSL(((i*137.508)%360)/360, .62, .52); return c.getHex() },
+    partMaterial(p){
+      const preset=this.matPresets[this.matPreset]||this.matPresets.white;
+      const xray=this.shadeMode===3;
+      return new THREE.MeshStandardMaterial({
+        color:this.effColorHex(p), metalness:preset.metalness, roughness:preset.roughness,
+        envMap:preset.metalness>.3?(this._envTex||null):null, envMapIntensity:preset.envInt||1,
+        side:THREE.DoubleSide, transparent:xray, opacity:xray?.34:1, depthWrite:!xray });
+    },
+    /* 外观统一刷新：材质预设 + 配色模式 + 半透明 X-ray */
+    applyLook(){
+      const preset=this.matPresets[this.matPreset]||this.matPresets.white;
+      const xray=this.shadeMode===3;
+      const paint=(mat,hex)=>{
+        if(!mat) return;
+        mat.color.setHex(hex);
+        mat.metalness=preset.metalness; mat.roughness=preset.roughness;
+        mat.envMap=preset.metalness>.3?(this._envTex||null):null;
+        mat.envMapIntensity=preset.envInt||1;
+        mat.transparent=xray; mat.opacity=xray?.34:1; mat.depthWrite=!xray;
+        mat.side=THREE.DoubleSide; mat.needsUpdate=true;
+      };
+      if(this.parts.length || this._frag){
+        this.parts.forEach(p=>{ const e=this._partMap&&this._partMap[p.id]; if(e) paint(e.mesh.material, this.effColorHex(p)) });
+        if(this._frag) paint(this._frag.mesh.material, this.effColorHex(null));
+      } else {
+        (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, preset.color) });
+      }
+    },
+    loadParts(force){
+      if(this.partsState==='loading' || this.partsState==='building') return;
+      this.partsState='loading'; this.partsError='';
+      const tok=localStorage.getItem('orange_token')||'';
+      const url=`/api/asset-server/asset/${this.asset.id}/parts${force?'?t='+Date.now():''}`;
+      fetch(url,{headers:{Authorization:'Bearer '+tok}})
+        .then(async r=>{
+          if(r.status===409) throw new Error('真实网格还没转换完成，等「真实网格」就绪后再拆分');
+          if(!r.ok) throw new Error('HTTP '+r.status);
+          const buf=await r.arrayBuffer();
+          const dv=new DataView(buf);
+          if(buf.byteLength<16) throw new Error('分件数据为空');
+          const magic=String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3));
+          if(magic!=='CVP1') throw new Error('分件数据格式不符（'+magic+'）');
+          const metaLen=dv.getUint32(4,true);
+          if(8+metaLen>buf.byteLength) throw new Error('分件数据头损坏');
+          const meta=JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(buf,8,metaLen)));
+          // meta 长度已按 4 字节对齐，可以直接建 Float32Array 视图（零拷贝）
+          const pos=new Float32Array(buf, 8+metaLen);
+          this.buildParts(meta, pos);
+        })
+        .catch(e=>{
+          this.partsState='failed'; this.partsError=e.message||String(e);
+          this.$message({type:'warning',duration:6000,message:'零件拆分失败：'+(e.message||e)});
+        });
+    },
+    /* 分块构件：每帧最多干 26ms，避免上千块把主线程卡死 */
+    buildParts(meta, pos){
+      if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
+      this.clearSelection();
+      // 清掉整件网格/旧分件（此时是替换关系，不是叠加）
+      [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c) });
+      this._wire=null; this._wires=[]; this._mesh=null; this._meshes=[]; this._edgeSets=null;
+      const inner=new THREE.Group(); this._group.add(inner); this._partGroup=inner;
+
+      const all=(meta.parts||[]);
+      const indiv=all.slice(0, MAX_INDIV);
+      const rest=all.slice(MAX_INDIV);
+      this.parts=indiv.map(p=>({ id:p.id, name:p.name, count:p.count, bbox:p.bbox, area:p.area,
+        hidden:false, auto:this.partAutoColor(p.id), color:null }));
+      this.fragCount=rest.length;
+      this.fragFaces=rest.reduce((s,p)=>s+p.count,0);
+      this.fragHidden=false; this.fragColor=null;
+      this._partMap={}; this._frag=null; this._isoId=null;
+      this.meshTri=meta.tris||0; this._zUp=true;
+      this.partsState='building';
+      this.partsBuild={done:0,total:indiv.length+1};
+      this.partsCost=meta.cost||0;
+
+      const sliceGeo=(p)=>{
+        const s=p.start*9, e=(p.start+p.count)*9;
+        const g=new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos.subarray(s,e)),3));
+        g.rotateX(-Math.PI/2);          // CATIA Z-up → three.js Y-up（与整件路径一致）
+        try{
+          if(g.attributes.normal) g.deleteAttribute('normal');
+          const m=mergeVertices(g,1e-4); m.computeVertexNormals(); return m;
+        }catch(e){ g.computeVertexNormals(); return g }
+      };
+      const edgeOf=(geo)=> new THREE.LineSegments(new THREE.EdgesGeometry(geo,32),
+        new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
+
+      let i=0;
+      const step=()=>{
+        const t0=performance.now();
+        while(i<indiv.length && performance.now()-t0<26){
+          const p=indiv[i];
+          const geo=sliceGeo(p);
+          const mesh=new THREE.Mesh(geo, this.partMaterial(this.parts[i]));
+          const wire=edgeOf(geo);
+          wire.visible=this.shadeMode!==2;
+          mesh.add(wire); inner.add(mesh);
+          this._partMap[p.id]={ mesh, wire };
+          i++; this.partsBuild.done=i;
+        }
+        if(i<indiv.length){ this._partsRAF=requestAnimationFrame(step); return }
+        this.buildFragments(rest, pos, inner);
+        this._meshes=[]; this._wires=[];
+        inner.traverse(o=>{ if(o.isMesh||o.isLineSegments) this._meshes.push(o) });
+        inner.traverse(o=>{ if(o.isLineSegments) this._wires.push(o) });
+        this.partsState='ready'; this.partsBuild=null;
+        this.meshState='ready'; this.loading=false; this.isProxy=false;
+        this.formatTag='STL 实体网格 · 分件 '+all.length+' 块（'+(this.meshTri||0).toLocaleString()+' 面）';
+        this.collectMeshes(inner);
+        this.fitReal(inner);
+        this.applyLook();
+      };
+      step();
+    },
+    /* 其余小件合并成一块「碎片」：draw call 从上千降到 1，逐条看不出差别 */
+    buildFragments(rest, pos, inner){
+      if(!rest.length){ this._frag=null; return }
+      let total=0; rest.forEach(p=>{ total+=p.count });
+      const arr=new Float32Array(total*9);
+      let o=0;
+      rest.forEach(p=>{ const s=p.start*9, e=(p.start+p.count)*9; arr.set(pos.subarray(s,e), o); o+=(e-s) });
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(arr,3));
+      g.rotateX(-Math.PI/2);
+      let geo=g;
+      try{ const m=mergeVertices(g,1e-4); m.computeVertexNormals(); geo=m }catch(e){ g.computeVertexNormals() }
+      const mesh=new THREE.Mesh(geo, this.partMaterial(null));
+      let wire=null;
+      if(total<150000){    // 碎片多为小件，边线意义不大且很慢，量大时跳过
+        wire=new THREE.LineSegments(new THREE.EdgesGeometry(geo,32),
+          new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.8 }));
+        wire.visible=this.shadeMode!==2; mesh.add(wire);
+      }
+      inner.add(mesh);
+      this._frag={ mesh, wire };
+    },
+    /* ---- 列表交互 ---- */
+    rowTarget(r){
+      if(r.kind==='frag') return this._frag && this._frag.mesh;
+      const e=this._partMap && this._partMap[r.id];
+      return e && e.mesh;
+    },
+    togglePartRow(r){
+      if(r.kind==='frag'){
+        this.fragHidden=!this.fragHidden;
+        const t=this.rowTarget(r); if(t) t.visible=!this.fragHidden;
+      } else {
+        const p=this.parts.find(x=>x.id===r.id); if(!p) return;
+        p.hidden=!p.hidden;
+        const t=this.rowTarget(r); if(t) t.visible=!p.hidden;
+        if(this._isoId===p.id && p.hidden) this._isoId=null;
+      }
+      this._edgeVer=(this._edgeVer||0)+1;
+    },
+    showAllParts(){
+      this.parts.forEach(p=>{ p.hidden=false; const e=this._partMap[p.id]; if(e){ e.mesh.visible=true; e.wire.visible=this.shadeMode!==2 } });
+      this.fragHidden=false;
+      if(this._frag){ this._frag.mesh.visible=true; if(this._frag.wire) this._frag.wire.visible=this.shadeMode!==2 }
+      this._isoId=null; this._edgeVer=(this._edgeVer||0)+1;
+    },
+    hideAllParts(){
+      this.parts.forEach(p=>{ p.hidden=true; const e=this._partMap[p.id]; if(e) e.mesh.visible=false });
+      this.fragHidden=true; if(this._frag) this._frag.mesh.visible=false;
+      this._isoId=null; this._edgeVer=(this._edgeVer||0)+1;
+    },
+    /* 单击 = 隔离（只留这一件），再点一次恢复 */
+    selectPartRow(r){
+      if(this.partsState!=='ready') return;
+      if(this._isoId!=null && String(this._isoId)===String(r.id) && r.kind==='part'){
+        this.showAllParts(); this.partSel=''; return;
+      }
+      this.parts.forEach(p=>{ const e=this._partMap[p.id]; if(e) e.mesh.visible=(r.kind==='part' && p.id===r.id) });
+      if(this._frag) this._frag.mesh.visible=(r.kind==='frag');
+      this._isoId=(r.kind==='part'? r.id : 'frag');
+      this.partSel=r.key;
+      this._edgeVer=(this._edgeVer||0)+1;
+    },
+    /* 双击 = 把镜头推到这一件（不改可见性） */
+    focusPartRow(r){
+      const t=this.rowTarget(r); if(!t) return;
+      this.partSel=r.key; this.focusOn(t);
+    },
+    focusOn(obj){
+      const box=new THREE.Box3().setFromObject(obj);
+      if(box.isEmpty()) return;
+      const c=box.getCenter(new THREE.Vector3()), sz=box.getSize(new THREE.Vector3()).length()||1;
+      this._target.copy(c);
+      this._sph.radius=Math.max(14, sz*0.9);
+      this.applyCam(this._camera);
+    },
+    setPartColor(r,hex){
+      const v=parseInt(String(hex).replace('#',''),16);
+      if(isNaN(v)) return;
+      if(r.kind==='frag'){
+        this.fragColor=v;
+        if(this._frag) this._frag.mesh.material.color.setHex(v);
+        return;
+      }
+      const p=this.parts.find(x=>x.id===r.id); if(!p) return;
+      p.color=v;
+      const e=this._partMap[p.id]; if(e) e.mesh.material.color.setHex(v);
+    },
+    /* 清掉所有手工指定色，回到「自动分件色 / 统一颜色」 */
+    clearPartColors(){
+      this.parts.forEach(p=>{ p.color=null });
+      this.fragColor=null;
+      this.applyLook();
     },
     download(){ const a=this.asset;
       fetch(this.fileUrl(a)).then(r=>r.blob()).then(b=>{ const url=URL.createObjectURL(b);
@@ -1418,6 +1772,44 @@ export default {
 .an-note i{margin-right:4px}
 .an-export{display:block;width:calc(100% - 24px);margin:0 12px 12px;background:#2e9d6e;border:none;color:#fff;padding:8px 0;border-radius:3px;cursor:pointer;font-size:11px;font-weight:600}
 .an-export:hover{background:#35b57f}
+/* ---- 零件 / 图层面板（左侧，与右侧测量/分析面板对称） ---- */
+.cv-parts-panel{position:absolute;left:16px;top:16px;width:286px;background:rgba(28,30,33,.95);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden;display:flex;flex-direction:column;max-height:calc(100vh - 172px)}
+.pp-look{padding:9px 12px 4px;border-bottom:1px solid #303236}
+.pp-row{display:flex;align-items:flex-start;gap:8px;margin-bottom:7px}
+.pp-lb{font-size:10px;color:#8b9199;padding-top:4px;width:26px;flex:none}
+.pp-chips{display:flex;flex-wrap:wrap;gap:4px;flex:1}
+.pp-chips button{display:flex;align-items:center;gap:4px;background:#242629;border:1px solid #3a3d41;color:#aeb3bb;font-size:10px;padding:3px 7px;border-radius:3px;cursor:pointer}
+.pp-chips button:hover{border-color:#4d5158;color:#e6e9ee}
+.pp-chips button.on{background:#1c3329;border-color:#35b57f;color:#5fe0a4}
+.pp-chips button i{width:8px;height:8px;border-radius:2px;display:inline-block}
+.pp-bar{display:flex;align-items:center;gap:10px;padding:6px 12px;border-bottom:1px solid #303236;font-size:10px;color:#8b9199}
+.pp-state{color:#9aa0a8}
+.pp-bar .cmp-link{margin-left:auto;color:#5fa8ff;cursor:pointer}
+.pp-bar .cmp-link + .cmp-link{margin-left:0}
+.pp-search{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #303236}
+.pp-search input{flex:1;background:#1b1c1f;border:1px solid #34363c;border-radius:3px;color:#d5d8dc;font-size:11px;padding:4px 7px;outline:none}
+.pp-search input:focus{border-color:#35b57f}
+.pp-list{overflow-y:auto;flex:1;min-height:80px}
+.pp-item{display:flex;align-items:center;gap:7px;padding:5px 12px;font-size:11px;border-bottom:1px solid #26282b;cursor:default}
+.pp-item:hover{background:#26282c}
+.pp-item.sel{background:#1c3329;box-shadow:inset 2px 0 0 #35b57f}
+.pp-item.off .pp-name,.pp-item.off .pp-meta{color:#5d626a;text-decoration:line-through}
+.pp-eye{color:#8f959d;cursor:pointer;font-size:13px}
+.pp-eye:hover{color:#e6e9ee}
+.pp-item.off .pp-eye{color:#4a4d55}
+.pp-color{width:14px;height:14px;padding:0;border:1px solid #3a3d41;border-radius:3px;background:transparent;cursor:pointer;flex:none}
+.pp-color::-webkit-color-swatch-wrapper{padding:0}
+.pp-color::-webkit-color-swatch{border:none;border-radius:2px}
+.pp-name{flex:1;color:#d5d8dc;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pp-item.sel .pp-name{color:#5fe0a4;font-weight:600}
+.pp-meta{color:#767c85;font-size:10px;flex:none}
+.pp-empty{padding:16px 12px;color:#767c85;font-size:11px;text-align:center;line-height:1.6}
+.pp-foot{display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:10px;color:#6b7078;border-top:1px solid #303236}
+.pf-tip{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pp-foot .cmp-link{color:#5fa8ff;cursor:pointer;flex:none}
+.pp-prog{position:relative;height:18px;background:#1b1c1f;border-top:1px solid #303236}
+.pp-prog b{position:absolute;left:0;top:0;bottom:0;background:rgba(53,181,127,.28);transition:width .12s}
+.pp-prog em{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:10px;color:#9aa0a8}
 .cv-loading{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#e8eaee}
 /* eDrawings 真实快照浮层（白色主题） */
 .cv-snap{position:absolute;inset:0;background:#f4f5f7;display:flex;flex-direction:column;z-index:20}
