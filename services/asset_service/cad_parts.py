@@ -180,15 +180,42 @@ def split_parts(stl_path, json_out=None, bin_out=None, decimals=3, verbose=False
         "cost": round(time.time() - t0, 2),
     }
 
+    real_bin = None
     if bin_out:
-        _write_bin(bin_out, meta, verts[order], normals[order])
+        real_bin = _write_bin(bin_out, meta, verts[order], normals[order])
     if json_out:
         _write_json(json_out, meta)
     if verbose:
         print("split %s -> %d parts / %d tris in %.2fs (%s naming: %d semantic)"
               % (os.path.basename(stl_path), len(parts), n, time.time() - t0,
                  naming["mode"], naming["semantic"]))
+    if real_bin and os.path.abspath(real_bin) != os.path.abspath(bin_out or ""):
+        # 正式缓存被占用，退到了备名：只告诉调用方本次读哪个文件，不写进 meta 落盘
+        meta["_bin_fallback"] = real_bin
     return meta
+
+
+def _commit(tmp, dst, tries=12, delay=0.25):
+    """把 tmp 提交成 dst，返回**实际可用的路径**。
+
+    Windows 上 os.replace 会因为目标文件「正在被别的句柄读」而抛
+    PermissionError(5)：/parts 用 FileResponse 流式发送 40MB 分件包，传输期间
+    文件是打开的；用户连点「重新拆分」、或前端并发重试时，新算出来的 tmp 就替换
+    不进去，一路冒到接口变成 500。另外刚写完的大文件常被 Defender 实时扫描短暂
+    锁定，同样会返回 5。
+
+    所以这里先重试（最多 ~3s，足够等一次扫描/传输结束）；还不行就把 tmp 落成
+    带进程号+时间戳的备名，让**本次请求照样能拿到正确数据**，正式缓存留待下次重建。
+    """
+    for _ in range(tries):
+        try:
+            os.replace(tmp, dst)
+            return dst
+        except OSError:
+            time.sleep(delay)
+    alt = "%s.%d.%d.new" % (dst, os.getpid(), int(time.time() * 1000))
+    os.replace(tmp, alt)
+    return alt
 
 
 def _write_json(path, meta):
@@ -196,7 +223,7 @@ def _write_json(path, meta):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, path)
+    return _commit(tmp, path)
 
 
 def _write_bin(path, meta, verts, normals):
@@ -213,7 +240,7 @@ def _write_bin(path, meta, verts, normals):
         f.write(raw)
         f.write(pos.tobytes())
         f.write(nrm.tobytes())
-    os.replace(tmp, path)
+    return _commit(tmp, path)
 
 
 def read_bin_header(path):
@@ -225,6 +252,45 @@ def read_bin_header(path):
         n = struct.unpack("<I", f.read(4))[0]
         raw = f.read(n)
     return json.loads(raw.decode("utf-8"))
+
+
+def bin_size_ok(path, tris):
+    """bin 长度是否与三角面数自洽（每面 9 float 位置 + 9 float 法线 = 72 字节）。
+
+    用来挡住「bin 已换成新版、json 还是旧版」这种半截状态——两者 parts/start
+    对不上时前端会把零件切错位，比直接报错更难查。
+    """
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != MAGIC:
+                return False
+            n = struct.unpack("<I", f.read(4))[0]
+        return os.path.getsize(path) == 8 + n + 72 * int(tris)
+    except Exception:
+        return False
+
+
+def bin_matches_json(bin_path, meta):
+    """bin 内嵌的 meta 是否与 sidecar json 完全一致（长度 + 面数 + 每块 id/start/count/name）。
+
+    长度自洽不够：同一个 STL 重算两次长度一样但零件顺序变了，前端照样切错位。
+    """
+    if not bin_size_ok(bin_path, meta.get("tris", 0)):
+        return False
+    try:
+        head = read_bin_header(bin_path)
+    except Exception:
+        return False
+    if int(head.get("tris") or 0) != int(meta.get("tris") or 0):
+        return False
+    a, b = head.get("parts") or [], meta.get("parts") or []
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if (x.get("id") != y.get("id") or x.get("start") != y.get("start")
+                or x.get("count") != y.get("count") or x.get("name") != y.get("name")):
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------

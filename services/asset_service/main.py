@@ -202,6 +202,7 @@ def _purge_mesh_caches(row, stl_out):
                 os.remove(p)
         except Exception:
             pass
+    _clean_parts_junk(row)
 
 
 def _mesh_response(row, stl_out):
@@ -365,25 +366,49 @@ def _write_part_names(row, names):
     os.replace(tmp, p)
 
 
+def _clean_parts_junk(row):
+    """清掉 _commit 降级时留下的 *.parts.bin.*.new（正式缓存可用后即可删）。"""
+    js, bn = _parts_paths(row)
+    d = os.path.dirname(bn)
+    base = os.path.basename(bn) + "."
+    try:
+        for f in os.listdir(d):
+            if f.startswith(base) and f.endswith(".new"):
+                try:
+                    os.remove(os.path.join(d, f))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def _ensure_parts(row, stl_out):
     """确保分件产物存在且比 STL 新；同步执行（1.2M 面约 3 秒）。返回 (meta, binpath)。"""
     js, bn = _parts_paths(row)
     import threading
+    import cad_parts as CP
     lock = _PARTS_LOCKS.setdefault(bn, threading.Lock())
     with lock:
         fresh = (os.path.exists(bn) and os.path.exists(js)
                  and os.path.getmtime(bn) >= os.path.getmtime(stl_out))
-        import cad_parts as CP
         if fresh:
             try:
                 with open(js, "r", encoding="utf-8") as f:
                     meta = json.load(f)
-                # version 3 起带自动识别命名 + 语义归组排序；旧缓存直接重算
-                if int(meta.get("version") or 1) >= 5:
+                # version 5 起带自动识别命名 + 语义归组排序；旧缓存直接重算
+                if (int(meta.get("version") or 1) >= 5
+                        and CP.bin_matches_json(bn, meta)):
+                    _clean_parts_junk(row)
                     return meta, bn
             except Exception:
                 pass
         meta = CP.split_parts(stl_out, js, bn)
+        alt = meta.pop("_bin_fallback", None)
+        if alt:
+            # 正式缓存被占用，本次先用备名顶上（下次请求会重建正式缓存）
+            print("[parts] cache busy, fallback -> %s" % os.path.basename(alt))
+            return meta, alt
+        _clean_parts_junk(row)
         return meta, bn
 
 

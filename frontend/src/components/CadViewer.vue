@@ -1655,7 +1655,12 @@ export default {
       Promise.all([namesP, fetch(url,{headers:{Authorization:'Bearer '+tok}})])
         .then(async ([names, r])=>{
           if(r.status===409) throw new Error('真实网格还没转换完成，等「真实网格」就绪后再拆分');
-          if(!r.ok) throw new Error('HTTP '+r.status);
+          if(!r.ok){
+            // 服务端把失败原因放在 JSON 的 msg 里，透出来比只显示 HTTP 500 有用得多
+            let why='';
+            try{ const j=await r.json(); why=(j&&(j.msg||j.detail))||'' }catch(_){}
+            throw new Error(why || ('服务端返回 '+r.status));
+          }
           const buf=await r.arrayBuffer();
           const dv=new DataView(buf);
           if(buf.byteLength<16) throw new Error('分件数据为空');
