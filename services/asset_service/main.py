@@ -116,6 +116,38 @@ def presign(data:dict=Body(...),u=Depends(auth)):
     return {"upload":storage.presign_upload(key),"download":storage.presign_download(key),"backend":type(storage).__name__}
 
 # ---------- 素材卡片缩略图（快，只读缓存/本地转换，不触发 eDrawings 慢渲染） ----------
+@app.post("/api/asset-server/asset/{aid}/thumbnail/render")
+def save_render_thumbnail(aid:int, data:dict=Body(...), u=Depends(auth)):
+    """接收前端 WebGL 渲染出的 PNG(dataURL)，作为该素材的真实模型缩略图存盘。
+
+    参考站点的做法：上传时用 Alias 离线渲染一张 760x512 图存 OSS，列表直接读 URL。
+    我们这里由浏览器 three.js 渲染 CVM1 网格后回传，效果一致。
+    """
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    import base64
+    url=data.get("png") or ""
+    if not url.startswith("data:image/"):
+        raise HTTPException(400,"不是有效的 PNG dataURL")
+    try:
+        raw=base64.b64decode(url.split(",",1)[1])
+        if not raw.startswith(b"\x89PNG"):
+            raise HTTPException(400,"图片数据不是 PNG")
+        import thumbnail as TH
+        os.makedirs(TH.THUMB_DIR, exist_ok=True)
+        safe=(row["object_key"] or str(aid)).replace("/","_").replace("\\","_")
+        out=os.path.abspath(os.path.join(TH.THUMB_DIR, safe+".render.png"))
+        tmp=out+".tmp"
+        with open(tmp,"wb") as f: f.write(raw)
+        os.replace(tmp,out)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500,"保存缩略图失败：%s"%e)
+    _log(u,"生成了模型渲染缩略图",row["name"])
+    return {"ok":True,"size":len(raw)}
+
+
 @app.get("/api/asset-server/asset/{aid}/thumbnail")
 def asset_thumbnail(aid:int,u=Depends(auth)):
     c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
@@ -128,7 +160,9 @@ def asset_thumbnail(aid:int,u=Depends(auth)):
     except Exception:
         p=None
     if not p or not os.path.exists(p): return Response(status_code=204)
-    return FileResponse(p,media_type="image/png",headers={"Cache-Control":"no-cache"})
+    return FileResponse(p,media_type="image/png",headers={
+        "Cache-Control":"no-cache",
+        "X-Render":"1" if p.endswith(".render.png") else "0"})
 
 # ---------- eDrawings 本地渲染接入（CATPart / CATProduct / WIRE 等专有格式） ----------
 SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "snapshots")

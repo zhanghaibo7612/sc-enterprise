@@ -140,6 +140,11 @@ def _kind_of(ext, file_type):
 def make_thumbnail(src, key, file_type="", name=""):
     """返回缩略图 PNG 路径；任何情况都尽量返回一张图（失败退化成类型图标）。"""
     try:
+        # 优先：浏览器 WebGL 离线渲染出的真实模型图（最接近参考站点的效果）
+        safe = (key or "unknown").replace("/", "_").replace("\\", "_")
+        rendered = os.path.join(THUMB_DIR, safe + ".render.png")
+        if os.path.exists(rendered):
+            return rendered
         cached = _find_fresh(key, src)
         if cached:
             return cached
