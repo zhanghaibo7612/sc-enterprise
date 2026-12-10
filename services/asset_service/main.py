@@ -293,6 +293,35 @@ def _parts_paths(row):
     return base + ".parts.json", base + ".parts.bin"
 
 
+def _names_path(row):
+    """零件自定义名称的 sidecar：与分件缓存同目录，不随分件缓存重建而丢失。"""
+    key = (row["object_key"] or "").replace("/", "_").replace("\\", "_")
+    base = os.path.abspath(os.path.join(MESH_DIR, key))
+    return base + ".partnames.json"
+
+
+def _read_part_names(row):
+    """读 {零件id(str): 自定义名}。文件缺失/损坏一律当空表，不影响看图。"""
+    p = _names_path(row)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _write_part_names(row, names):
+    p = _names_path(row)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(names, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, p)
+
+
 def _ensure_parts(row, stl_out):
     """确保分件产物存在且比 STL 新；同步执行（1.2M 面约 3 秒）。返回 (meta, binpath)。"""
     js, bn = _parts_paths(row)
@@ -344,9 +373,48 @@ def asset_parts_meta(aid:int, u=Depends(auth)):
     js,_=_parts_paths(row)
     if os.path.exists(js):
         with open(js, "r", encoding="utf-8") as f:
-            return json.load(f)
-    meta,_=_ensure_parts(row, stl_out)
+            meta=json.load(f)
+    else:
+        meta,_=_ensure_parts(row, stl_out)
+    names=_read_part_names(row)
+    if names:
+        for p in meta.get("parts",[]):
+            ov=names.get(str(p.get("id")))
+            if ov: p["name"]=ov
     return meta
+
+
+@app.get("/api/asset-server/asset/{aid}/parts/names")
+def asset_part_names(aid:int, u=Depends(auth)):
+    """零件自定义名称映射 {零件id: 名字}。
+
+    分件 meta 里只有「零件 N」这类自动编号，用户在零件树里改的名字单独存 sidecar，
+    不写回 parts 缓存（缓存会被重新拆分红掉）。
+    """
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    return _read_part_names(row)
+
+
+@app.put("/api/asset-server/asset/{aid}/parts/names")
+def asset_set_part_names(aid:int, data:dict=Body(...), u=Depends(auth)):
+    """整体覆盖保存零件名称映射（前端持有全量，改名/重置都走这一个口）。"""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone()
+    if not row: c.close(); raise HTTPException(404,"素材不存在")
+    raw=data.get("names")
+    if not isinstance(raw, dict): c.close(); raise HTTPException(400,"names 必须是对象")
+    clean={}
+    for k,v in raw.items():
+        try: pid=str(int(k))
+        except Exception: continue
+        name=str(v or "").strip()[:60]
+        if name and pid != "": clean[pid]=name
+    try:
+        _write_part_names(row, clean)
+    except Exception as e:
+        c.close(); raise HTTPException(500,"名称保存失败：%s"%e)
+    c.close(); _log(u,"重命名零件",row["name"])
+    return {"ok":True,"count":len(clean)}
 
 
 @app.get("/api/asset-server/asset/{aid}/mesh/status")

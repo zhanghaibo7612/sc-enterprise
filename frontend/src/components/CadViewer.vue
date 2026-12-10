@@ -213,8 +213,13 @@
             <i class="pp-eye el-icon-view" :title="r.hidden?'显示':'隐藏'" @click.stop="togglePartRow(r)"></i>
             <input class="pp-color" type="color" :value="r.colorHex"
                    :title="'单独上色：'+r.name" @input="setPartColor(r,$event.target.value)"/>
-            <span class="pp-name" :title="r.name+' · 单击隔离 / 双击聚焦'"
+            <input v-if="renameKey===r.key" class="pp-rename" ref="renameInput" v-model="renameDraft"
+                   maxlength="60" @keydown.enter.prevent="commitRename(r)" @keydown.esc.stop.prevent="cancelRename()"
+                   @blur="commitRename(r)" @click.stop/>
+            <span v-else class="pp-name" :title="r.name+' · 单击隔离 / 双击聚焦 / 铅笔改名'"
                   @click="selectPartRow(r)" @dblclick="focusPartRow(r)">{{ r.name }}</span>
+            <i v-if="r.kind==='part'" class="pp-edit el-icon-edit-outline"
+               :title="'重命名（F2）'" @click.stop="startRename(r)"></i>
             <span class="pp-meta">{{ r.count.toLocaleString() }} 面</span>
           </div>
           <div class="pp-empty" v-if="!partRows.length">
@@ -227,8 +232,9 @@
           <em>正在构件 {{ partsBuild.done }} / {{ partsBuild.total }}</em>
         </div>
         <div class="pp-foot">
-          <span class="pf-tip">单击=隔离 · 双击=聚焦 · 色块=单独上色</span>
+          <span class="pf-tip">单击=隔离 · 双击=聚焦 · 铅笔/F2=改名</span>
           <span class="cmp-link" @click="clearPartColors">清除单件色</span>
+          <span class="cmp-link" v-if="renamedCount" @click="resetPartNames">重置名称</span>
           <span class="cmp-link" @click="loadParts(true)" v-if="partsState!=='loading'">重新拆分</span>
         </div>
       </div>
@@ -273,6 +279,8 @@ export default {
     /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
     partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
     partsBuild:null, matPreset:'white', partColorMode:'auto',
+    /* 零件改名：renameKey=正在编辑的行 key，partNameMap=已保存的自定义名（id → 名字） */
+    renameKey:'', renameDraft:'', partNameMap:{},
     fragCount:0, fragFaces:0, fragHidden:false, fragColor:null,
     matPresets:{
       white :{ label:'白模',   color:0xf6f8fb, metalness:.05, roughness:.42, envInt:.55 },
@@ -376,6 +384,9 @@ export default {
       return m && m.hv ? m.hv : null;
     },
     /* ---- 零件 / 图层 ---- */
+    renamedCount(){
+      return this.parts.filter(p=>p.name!==p.base).length;
+    },
     partsVisibleCount(){
       const n=this.parts.filter(p=>!p.hidden).length;
       return n + (this.fragCount && !this.fragHidden ? this.fragCount : 0);
@@ -391,7 +402,7 @@ export default {
     /* 列表行：前 MAX_INDIV 个零件逐条，其余合并成「碎片」一行（避免上千行拖慢渲染） */
     partRows(){
       const rows=this.parts.map(p=>({
-        key:'p'+p.id, kind:'part', id:p.id, name:p.name, count:p.count,
+        key:'p'+p.id, kind:'part', id:p.id, name:p.name, base:p.base, count:p.count,
         hidden:!!p.hidden, colorHex:this.hx(this.effColorHex(p))
       }));
       if(this.fragCount){
@@ -400,7 +411,7 @@ export default {
       }
       const q=(this.partSearch||'').trim();
       if(!q) return rows;
-      return rows.filter(r=> r.name.indexOf(q)>=0 || String(r.count).indexOf(q)>=0);
+      return rows.filter(r=> r.name.indexOf(q)>=0 || String(r.base||'').indexOf(q)>=0 || String(r.count).indexOf(q)>=0);
     }
   },
   watch:{
@@ -418,6 +429,11 @@ export default {
       if(e.altKey && (e.key==='s'||e.key==='S')){ e.preventDefault(); this.toggleSelectMenu(); return }
       const typ=(e.target&&e.target.tagName||'').toLowerCase();
       const inField = typ==='input'||typ==='textarea';
+      /* F2 = 给当前选中的零件改名（零件面板打开时） */
+      if(e.key==='F2' && this.partsMode && this.partsState==='ready' && !inField){
+        const row=this.partRows.find(x=>x.key===this.partSel && x.kind==='part');
+        if(row){ e.preventDefault(); this.startRename(row); return }
+      }
       if(!inField && e.shiftKey && (e.key==='F'||e.key==='f')){ e.preventDefault(); this.setSelectMode('face'); return }
       if(!inField && !e.altKey && (e.key==='a'||e.key==='A')){ this.setSelectMode('all'); return }
       if(!inField && !e.altKey && (e.key==='e'||e.key==='E')){ this.setSelectMode('edge'); return }
@@ -425,6 +441,9 @@ export default {
       if(e.key==='F'||e.key==='f') this.fit();
       if(e.key==='Home') this.resetView();
       if(e.key==='Escape'){
+        if(this.renameKey){ this.cancelRename(); return }
+        /* 正在输入框里就只退出输入，别把整个查看器关了 */
+        if(inField){ if(e.target && e.target.blur) e.target.blur(); return }
         if(this.selectMenuOn){ this.selectMenuOn=false; return }
         if(this._selObj){ this.clearSelection(); return }
         if(this.measureMode) this.toggleMeasure();
@@ -433,7 +452,7 @@ export default {
       }
     }; window.addEventListener('keydown',this._key) },
   beforeDestroy(){ window.removeEventListener('keydown',this._key);
-    cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer);
+    cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer); clearTimeout(this._namesTimer);
     if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
     try{ this.clearSelection() }catch(e){}
     if(this._renderer){ this._renderer.dispose(); this._renderer.domElement.remove() } },
@@ -1609,13 +1628,24 @@ export default {
         (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, preset.color) });
       }
     },
+    /* 拉取「用户改过的零件名」，失败不阻断看图（只是名字回到「零件 N」） */
+    fetchPartNames(){
+      const tok=localStorage.getItem('orange_token')||'';
+      return fetch(`/api/asset-server/asset/${this.asset.id}/parts/names`,
+        {headers:{Authorization:'Bearer '+tok}})
+        .then(r=> r.ok ? r.json() : {})
+        .then(m=> (m && typeof m==='object') ? m : {})
+        .catch(()=> ({}));
+    },
     loadParts(force){
       if(this.partsState==='loading' || this.partsState==='building') return;
       this.partsState='loading'; this.partsError='';
+      this.renameKey=''; this.renameDraft='';
       const tok=localStorage.getItem('orange_token')||'';
       const url=`/api/asset-server/asset/${this.asset.id}/parts${force?'?t='+Date.now():''}`;
-      fetch(url,{headers:{Authorization:'Bearer '+tok}})
-        .then(async r=>{
+      const namesP=this.fetchPartNames();
+      Promise.all([namesP, fetch(url,{headers:{Authorization:'Bearer '+tok}})])
+        .then(async ([names, r])=>{
           if(r.status===409) throw new Error('真实网格还没转换完成，等「真实网格」就绪后再拆分');
           if(!r.ok) throw new Error('HTTP '+r.status);
           const buf=await r.arrayBuffer();
@@ -1626,6 +1656,7 @@ export default {
           const metaLen=dv.getUint32(4,true);
           if(8+metaLen>buf.byteLength) throw new Error('分件数据头损坏');
           const meta=JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(buf,8,metaLen)));
+          this.partNameMap=names||{};
           // meta 长度已按 4 字节对齐，可以直接建 Float32Array 视图（零拷贝）
           const pos=new Float32Array(buf, 8+metaLen);
           this.buildParts(meta, pos);
@@ -1655,7 +1686,8 @@ export default {
       const all=(meta.parts||[]);
       const indiv=all.slice(0, MAX_INDIV);
       const rest=all.slice(MAX_INDIV);
-      this.parts=indiv.map(p=>({ id:p.id, name:p.name, count:p.count, bbox:p.bbox, area:p.area,
+      this.parts=indiv.map(p=>({ id:p.id, name:(this.partNameMap[String(p.id)]||p.name), base:p.name,
+        count:p.count, bbox:p.bbox, area:p.area,
         hidden:false, auto:this.partAutoColor(p.id), color:null }));
       this.fragCount=rest.length;
       this.fragFaces=rest.reduce((s,p)=>s+p.count,0);
@@ -1799,6 +1831,54 @@ export default {
       this.parts.forEach(p=>{ p.color=null });
       this.fragColor=null;
       this.applyLook();
+    },
+    /* ---- 零件改名：铅笔 / F2 进入行内编辑，Enter 或失焦保存，Esc 放弃 ---- */
+    startRename(r){
+      if(!r || r.kind!=='part') return;
+      const p=this.parts.find(x=>x.id===r.id); if(!p) return;
+      this.partSel=r.key;
+      this.renameKey=r.key; this.renameDraft=p.name;
+      this.$nextTick(()=>{
+        const ref=this.$refs.renameInput;
+        const inp=Array.isArray(ref)? ref[0] : ref;
+        if(inp){ inp.focus(); if(inp.select) inp.select() }
+      });
+    },
+    cancelRename(){ this.renameKey=''; this.renameDraft='' },
+    commitRename(r){
+      if(this.renameKey!==r.key) return;      // Enter 之后紧跟的 blur 不再重复提交
+      const p=this.parts.find(x=>x.id===r.id);
+      const raw=(this.renameDraft||'').trim().slice(0,60);
+      this.renameKey=''; this.renameDraft='';
+      if(!p) return;
+      const next=raw || p.base;               // 清空 = 还原自动编号
+      if(next===p.name) return;
+      p.name=next;
+      if(next===p.base) this.$delete(this.partNameMap, String(p.id));
+      else this.$set(this.partNameMap, String(p.id), next);
+      this.savePartNames();
+    },
+    resetPartNames(){
+      if(!this.renamedCount) return;
+      this.parts.forEach(p=>{ p.name=p.base });
+      this.partNameMap={};
+      this.savePartNames();
+      this.$message({type:'success',message:'零件名称已恢复自动编号',duration:1600});
+    },
+    /* 全量覆盖保存；350ms 节流，连续改多个零件只发一次请求 */
+    savePartNames(){
+      clearTimeout(this._namesTimer);
+      this._namesTimer=setTimeout(()=>{
+        const tok=localStorage.getItem('orange_token')||'';
+        const snapshot=Object.assign({}, this.partNameMap);
+        fetch(`/api/asset-server/asset/${this.asset.id}/parts/names`,{
+          method:'PUT',
+          headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},
+          body:JSON.stringify({names:snapshot})
+        }).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status) })
+          .catch(e=> this.$message({type:'warning',duration:5000,
+            message:'名字已改，但保存到服务器失败（刷新后会丢）：'+(e.message||e)}));
+      }, 350);
     },
     download(){ const a=this.asset;
       fetch(this.fileUrl(a)).then(r=>r.blob()).then(b=>{ const url=URL.createObjectURL(b);
@@ -1979,10 +2059,16 @@ export default {
 .pp-color::-webkit-color-swatch{border:none;border-radius:2px}
 .pp-name{flex:1;color:#d5d8dc;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pp-item.sel .pp-name{color:#5fe0a4;font-weight:600}
+/* 行内改名输入框：占据名字那一列，宽度跟手 */
+.pp-rename{flex:1;min-width:0;height:18px;padding:0 5px;font-size:11px;font-family:inherit;
+  color:#eef1f5;background:#16181b;border:1px solid #35b57f;border-radius:3px;outline:none}
+.pp-edit{color:#6d737b;font-size:12px;cursor:pointer;flex:none;opacity:0;transition:opacity .12s}
+.pp-item:hover .pp-edit{opacity:1}
+.pp-edit:hover{color:#5fe0a4}
 .pp-meta{color:#767c85;font-size:10px;flex:none}
 .pp-empty{padding:16px 12px;color:#767c85;font-size:11px;text-align:center;line-height:1.6}
-.pp-foot{display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:10px;color:#6b7078;border-top:1px solid #303236}
-.pf-tip{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pp-foot{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:6px 12px;font-size:10px;color:#6b7078;border-top:1px solid #303236;background:#1f2124;position:relative;z-index:1}
+.pf-tip{flex:1 1 100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pp-foot .cmp-link{color:#5fa8ff;cursor:pointer;flex:none}
 .pp-prog{position:relative;height:18px;background:#1b1c1f;border-top:1px solid #303236}
 .pp-prog b{position:absolute;left:0;top:0;bottom:0;background:rgba(53,181,127,.28);transition:width .12s}
