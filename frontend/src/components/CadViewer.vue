@@ -11,7 +11,7 @@
     <!-- 菜单行 -->
     <div class="cv-menus">
       <span class="cv-menu">视图 <em>Alt+V</em></span>
-      <span class="cv-menu" :class="{on:selectMenuOn||selectMode!=='all'}" @click="toggleSelectMenu">选择 <em>Alt+S</em></span>
+      <span class="cv-menu" :class="{on:selectMenuOn||selectMode!=='all'}" @click="toggleSelectMenu">选择<span class="cv-mode-tag" v-if="selectMode!=='all'">{{ selModeName }}</span> <em>Alt+S</em></span>
       <span class="cv-menu" :class="{on:measureMode}" @click="toggleMeasure">测量 <em>Alt+M</em></span>
       <span class="cv-menu" :class="{on:analysisMode}" @click="toggleAnalysis">分析 <em>Alt+A</em></span>
       <span class="cv-menu" :class="{on:meshState==='ready'||meshState==='converting'}" @click="loadRealMesh(true)">真实网格 <em>Alt+G</em></span>
@@ -326,6 +326,8 @@ export default {
     hoverSp:null, hoverEdgeSp:null, hoverKindLabel:'' } },
   computed:{
     shadeLabel(){ return this.shadeLabels[this.shadeMode] },
+    /* 当前拾取粒度：显示在「选择」菜单上，避免误以为点一下就是选面 */
+    selModeName(){ return {all:'全部', face:'面', edge:'边', point:'点'}[this.selectMode]||'全部' },
     engineLabel(){ return this.ext()==='wire' ? 'Alias' : 'eDrawings' },
     /* 把 12 条棱展开成 24 块柄板：每条棱两块，各贴在一个相邻面的平面上。
        原因是柄板是"平面"——只贴一面时，正看另一面有两条边会看不到柄（侧视厚度为 0）。
@@ -836,11 +838,32 @@ export default {
       }
       return face;
     },
+    /* 整件几何的拾取/高亮用哪个变换：分件模式下几何空间没变，跟着分件组走 */
+    pickMatrix(){
+      if(this._partGroup) return this._partGroup.matrixWorld;
+      if(this._mesh) return this._mesh.matrixWorld;
+      return this._group.matrixWorld;
+    },
+    /* 分件模式下补打一枪整件几何：分件几何按零件重排过、丢了曲面编号，
+       但顶点坐标与整件几何完全一致，重打就能拿回原始三角面 -> 曲面 id */
+    raycastFull(e){
+      if(!this._renderer||!this._fullGeo) return null;
+      const el=this._renderer.domElement, r=el.getBoundingClientRect();
+      const mouse=new THREE.Vector2(((e.clientX-r.left)/r.width)*2-1, -((e.clientY-r.top)/r.height)*2+1);
+      const ray=new THREE.Raycaster(); ray.setFromCamera(mouse,this._camera);
+      if(this._partGroup) this._partGroup.updateMatrixWorld(true);
+      else if(this._mesh) this._mesh.updateMatrixWorld(true);
+      const tmp=new THREE.Mesh(this._fullGeo);
+      tmp.matrixAutoUpdate=false;
+      tmp.matrixWorld.copy(this.pickMatrix());
+      const hits=ray.intersectObject(tmp,false);
+      return hits.length?hits[0]:null;
+    },
     /* 按 CAD 面编号抽出该面的全部三角面，拼成可直接挂到场景的几何（世界坐标）。
        STL 时代只能选到一个三角形，因为三角面本身没有"面"的概念；
        CVM1 v2 里每个三角面带曲面 id，这里按 id 聚合就还原出 CAD 的一整块面。 */
     buildFaceGeometry(pid){
-      const mesh=this._mesh, geo=mesh&&mesh.geometry, pat=this._patch;
+      const geo=this._fullGeo||(this._mesh&&this._mesh.geometry), pat=this._patch;
       if(!geo || !pat || !geo.index) return null;
       const idx=geo.index, pos=geo.attributes.position, n=pat.length;
       let cnt=0;
@@ -863,17 +886,21 @@ export default {
       }
       const g=new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(arr,3));
-      g.applyMatrix4(mesh.matrixWorld);      // 面片跟着模型整体缩放/摆位
+      g.applyMatrix4(this.pickMatrix());      // 面片跟着模型整体缩放/摆位（分件模式走分件组的变换）
       return { geo:g, tris:cnt, area };
     },
     faceHighlightMat(opacity){
+      // 分件模式下分件几何的顶点被重新焊接，与整件几何的深度值对不齐，
+      // polygonOffset 压不住遮挡，直接关深度测试让选中面置顶显示
+      const top=!!this._partGroup;
       return new THREE.MeshBasicMaterial({ color:0x62c462, transparent:true, opacity,
-        side:THREE.DoubleSide, depthWrite:false,
+        side:THREE.DoubleSide, depthWrite:false, depthTest:!top,
         polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 });
     },
     /* 「面」模式下鼠标划过时淡淡预览一下是哪块面，点击才正式选中 */
     hoverFace(e){
-      if(!this._patch) return;
+      // 分件模式下每次悬停要全量射线扫整件几何（几十万面），太费，只保留点击拾取
+      if(!this._patch || this._partGroup) return;
       const now=performance.now();
       if(now-(this._lastFaceHover||0)<90) return;
       this._lastFaceHover=now;
@@ -922,13 +949,17 @@ export default {
       const vA=lA.clone().applyMatrix4(mw), vB=lB.clone().applyMatrix4(mw), vC=lC.clone().applyMatrix4(mw);
       if(this.selectMode==='face'){
         // 有 CAD 面编号时整块曲面高亮（和专业 CAD 查看器一致），没有才退回单三角形
-        const pid=(this._patch && o===this._mesh) ? this._patch[hit.faceIndex] : undefined;
+        let pid;
+        if(o===this._mesh && this._patch) pid=this._patch[hit.faceIndex];
+        else if(this._patch && this._fullGeo){
+          // 分件模式：分件网格没有曲面编号，回整件几何再拾一次
+          const h2=this.raycastFull(e);
+          if(h2) pid=this._patch[h2.faceIndex];
+        }
         if(pid!==undefined){
           const fg=this.buildFaceGeometry(pid);
           if(fg){
-            const m=new THREE.Mesh(fg.geo, new THREE.MeshBasicMaterial({
-              color:0x62c462, transparent:true, opacity:.82, side:THREE.DoubleSide,
-              depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 }));
+            const m=new THREE.Mesh(fg.geo, this.faceHighlightMat(.82));
             m.renderOrder=998; this._scene.add(m); this._selObj=m;
             const a=fg.area, areaTxt=a>=1e6 ? (a/1e6).toFixed(2)+' m²' : a.toFixed(0)+' mm²';
             this.selectInfo='已选择曲面 #'+(pid+1)+' · 面积 '+areaTxt+' · '+fg.tris.toLocaleString()+' 三角面';
@@ -1500,6 +1531,9 @@ export default {
     },
     /* 公共收尾：清场 -> 建 mesh（+ 线框）-> 刷新标签/分析/取景 */
     _installMesh(geo, wireGeo, tris, patch, nFace){
+      // 上一份整件几何若已不在场景里（分件模式下换模型），这里顺手释放
+      if(this._fullGeo && this._fullGeo!==geo &&
+         !this._group.children.some(c=>c.geometry===this._fullGeo)) this._fullGeo.dispose();
       [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
       const mesh=new THREE.Mesh(geo, this.partMaterial(null));
       if(wireGeo){
@@ -1512,6 +1546,9 @@ export default {
       this._meshes=[mesh]; this._mesh=mesh;
       // CAD 面编号：三角面 index -> 曲面 id，点选时整块曲面高亮（对齐专业 CAD 查看器）
       this._patch=patch||null; this._faceCount=nFace||0;
+      // 分件后整件网格会被替换掉，但几何先留着：分件几何与它同一坐标空间，
+      // 「面」拾取要靠它还原原始三角面 -> 曲面 id
+      this._fullGeo=geo;
       // 换回整件网格时清掉分件状态，避免两套对象同时存在
       this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
       this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
@@ -1603,7 +1640,15 @@ export default {
       if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
       this.clearSelection();
       // 清掉整件网格/旧分件（此时是替换关系，不是叠加）
-      [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c) });
+      // 整件几何要留给「面」拾取，只释放它的线框/材质等渲染资源
+      const keep=this._fullGeo;
+      [...this._group.children].forEach(c=>{
+        this._group.remove(c);
+        if(c.geometry===keep){
+          c.children.slice().forEach(k=>this._disposeObj(k));
+          if(c.material&&c.material.dispose) c.material.dispose();
+        } else this._disposeObj(c);
+      });
       this._wire=null; this._wires=[]; this._mesh=null; this._meshes=[]; this._edgeSets=null;
       const inner=new THREE.Group(); this._group.add(inner); this._partGroup=inner;
 
@@ -1777,6 +1822,7 @@ export default {
 .cv-menu em{font-style:normal;color:#7a8088;font-size:10px;margin-left:4px}
 .cv-menu:hover{background:#2c2e31}
 .cv-menu.on{color:#fff;border-bottom-color:#ff5a5a}
+.cv-mode-tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;background:#35b57f;color:#0f1012;font-size:11px;line-height:15px}
 .cv-select-pop{position:absolute;top:100%;left:64px;z-index:40;background:#26272b;border:1px solid #3a3c42;border-radius:8px;padding:12px 12px 6px;box-shadow:0 12px 30px rgba(0,0,0,.5);width:246px}
 .sp-row{display:flex;gap:6px}
 .sp-item{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:9px 4px 7px;background:#1f2024;border:1px solid #34363c;border-radius:6px;color:#aeb3bb;cursor:pointer;transition:.15s}
