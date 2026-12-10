@@ -170,6 +170,51 @@ def _mesh_out_path(row):
     return os.path.abspath(os.path.join(MESH_DIR, key + ".stl"))
 
 
+def _prep_out_path(row):
+    """CVM1 预处理产物（索引几何 + 平滑法线 + 硬边）。"""
+    key = (row["object_key"] or "").replace("/", "_").replace("\\", "_")
+    return os.path.abspath(os.path.join(MESH_DIR, key + ".mesh.bin"))
+
+
+_PREP_LOCKS = {}
+
+
+def _ensure_prepared(row, stl_out):
+    """确保 CVM1 预处理存在且比 STL 新；同步执行（67 万面约 2 秒）。"""
+    import threading
+    import cad_mesh_prep as MP
+    out = _prep_out_path(row)
+    lock = _PREP_LOCKS.setdefault(out, threading.Lock())
+    with lock:
+        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(stl_out):
+            return out
+        MP.prep_file(stl_out, out)
+        return out
+
+
+def _purge_mesh_caches(row, stl_out):
+    """精度设置变化或缓存损坏时，连同分件/预处理产物一起清掉。"""
+    js, bn = _parts_paths(row)
+    for p in (stl_out, stl_out + ".srcinfo", bn, js, _prep_out_path(row)):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+def _mesh_response(row, stl_out):
+    """优先返回 CVM1（前端零解析、法线保硬边）；生成失败则退回 STL。"""
+    try:
+        prep = _ensure_prepared(row, stl_out)
+        return FileResponse(prep, media_type="application/octet-stream",
+                            headers={"X-Mesh-Format": "cvm1", "X-Mesh-Cache": "hit"})
+    except Exception as e:
+        import cad_mesh_bridge as MB
+        n = MB.stl_triangle_count(stl_out)
+        return FileResponse(stl_out, media_type="model/stl",
+                            headers={"X-Mesh-Format": "stl", "X-Mesh-Cache": "hit",
+                                     "X-Triangles": str(n), "X-Prep-Error": str(e)[:120]})
 def _mesh_convert_worker(aid, src, out):
     """后台线程：子进程执行 eDrawings -> STL，完成后更新任务状态。"""
     import cad_mesh_bridge as MB
@@ -207,19 +252,16 @@ def asset_mesh(aid:int, refresh:int=0, u=Depends(auth)):
     import cad_mesh_bridge as MB
 
     if refresh:
-        try:
-            if os.path.exists(out): os.remove(out)
-        except Exception: pass
+        _purge_mesh_caches(row, out)
         _MESH_JOBS.pop(aid, None)
 
-    # 已有有效 STL -> 直接返回
+    # 已有有效 STL 且精度匹配 -> 直接返回（优先 CVM1 预处理格式）
     if os.path.exists(out):
-        n=MB.stl_triangle_count(out)
-        if n>0:
-            return FileResponse(out, media_type="model/stl",
-                                headers={"X-Mesh-Cache":"hit","X-Triangles":str(n)})
-        try: os.remove(out)   # 清掉 0 面的无效残留
-        except Exception: pass
+        if MB.cache_valid(out, src):
+            job=_MESH_JOBS.get(aid)
+            if job: job.update(status="ready", tri=MB.stl_triangle_count(out))
+            return _mesh_response(row, out)
+        _purge_mesh_caches(row, out)   # 旧精度/残留下次重转
 
     # 触发/查询后台转换
     job=_MESH_JOBS.get(aid)
@@ -234,9 +276,7 @@ def asset_mesh(aid:int, refresh:int=0, u=Depends(auth)):
             _log(u,"触发真实网格转换",row["name"])
     job=_MESH_JOBS.get(aid) or {"status":"converting"}
     if job.get("status")=="ready" and os.path.exists(out):
-        n=job.get("tri") or MB.stl_triangle_count(out)
-        return FileResponse(out, media_type="model/stl",
-                            headers={"X-Mesh-Cache":"miss","X-Triangles":str(n)})
+        return _mesh_response(row, out)
     if job.get("status")=="failed":
         return JSONResponse({"status":"failed","msg":job.get("msg","转换失败")},status_code=503)
     return JSONResponse({"status":"converting","msg":job.get("msg","正在转换真实几何…")},status_code=202)

@@ -459,7 +459,8 @@ export default {
       const camera = new THREE.PerspectiveCamera(32, W/H, 0.1, 4000);
       const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true, preserveDrawingBuffer:true });
       renderer.setClearAlpha(0);
-      renderer.setSize(W,H); renderer.setPixelRatio(window.devicePixelRatio||1);
+      // 高分屏最多 2 倍像素比：轮廓锯齿明显少，又不至于在 4K 屏上把 67 万面拖爆
+      renderer.setSize(W,H); renderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
       vp.appendChild(renderer.domElement);
       scene.add(new THREE.HemisphereLight(0xffffff, 0x8e8d99, 1.2));
       const d = new THREE.DirectionalLight(0xffffff, .8); d.position.set(60,95,45); scene.add(d);
@@ -1356,8 +1357,9 @@ export default {
         });
       }catch(e){}
     },
-    /* 把 STL 二进制解析成 three.js 网格替换掉代理几何 */
+    /* 把 STL / CVM1 二进制解析成 three.js 网格替换掉代理几何 */
     applyMeshBuffer(buf){
+      if(this.applyPreparedMesh(buf)) return true;
       try{
         let geo=new STLLoader().parse(buf);
         // eDrawings 导出沿用 CATIA 的 Z 轴向上；three.js 是 Y 轴向上，转 -90° 让模型“立起来”
@@ -1372,28 +1374,69 @@ export default {
         }catch(e){ console.warn('[CadViewer] smooth failed, fallback:',e); geo.computeVertexNormals() }
         const tris=(geo.index ? geo.index.count : (geo.attributes.position && geo.attributes.position.count)) / 3 || 0;
         if(!tris) return false;
-        // 清空旧内容（代理几何/旧网格）
-        [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
-        const mesh=new THREE.Mesh(geo, this.partMaterial(null));
-        // 阈值提高到 32°：只保留明显锐边，曲面上的细分三角边不再显示
-        const wire=new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32),
+        // 阈值 32°：只保留明显锐边，曲面上的细分三角边不再显示
+        return this._installMesh(geo, new THREE.EdgesGeometry(geo, 32), tris);
+      }catch(e){ console.error('[CadViewer] mesh parse fail:', e); return false; }
+    },
+    /* CVM1：服务端预处理好的索引几何。
+       好处：① 前端不用再做 mergeVertices（几十万面时那步要卡 5-10 秒）
+             ② 法线是「按二面角分组」算的——曲面内平滑、硬边锐利，不再糊成塑料
+             ③ 直接带硬边索引，线框只画真正的棱，不会满屏三角噪点 */
+    applyPreparedMesh(buf){
+      try{
+        const dv=new DataView(buf);
+        const magic=String.fromCharCode(dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3));
+        if(magic!=='CVM1') return false;
+        const nV=dv.getUint32(8,true), nI=dv.getUint32(12,true), nE=dv.getUint32(16,true), mLen=dv.getUint32(20,true);
+        const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(buf,24,mLen)));
+        let off=24+mLen;
+        const pos=new Float32Array(buf.slice(off,off+nV*12)); off+=nV*12;
+        const nrm=new Float32Array(buf.slice(off,off+nV*12)); off+=nV*12;
+        const idx=new Uint32Array(buf.slice(off,off+nI*4)); off+=nI*4;
+        const edg=nE?new Uint32Array(buf.slice(off,off+nE*4)):null;
+        const geo=new THREE.BufferGeometry();
+        geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+        geo.setAttribute('normal',new THREE.BufferAttribute(nrm,3));
+        geo.setIndex(new THREE.BufferAttribute(idx,1));
+        geo.rotateX(-Math.PI/2);     // 同 STL 分支：CATIA 的 Z-up -> three.js 的 Y-up
+        this._zUp=true;
+        // 硬边线：拷贝一份位置，避免与主体几何共用 attribute（分件替换几何时会被释放）
+        let wireGeo=null;
+        if(edg && edg.length){
+          const wp=new Float32Array(edg.length*3);
+          for(let i=0;i<edg.length;i++){ const v=edg[i]*3; wp[i*3]=pos[v]; wp[i*3+1]=pos[v+1]; wp[i*3+2]=pos[v+2] }
+          wireGeo=new THREE.BufferGeometry();
+          wireGeo.setAttribute('position',new THREE.BufferAttribute(wp,3));
+        }
+        const tris=nI/3||meta.tris||0;
+        if(!tris) return false;
+        return this._installMesh(geo, wireGeo, tris);
+      }catch(e){ console.warn('[CadViewer] CVM1 parse fail, fallback to STL:',e); return false }
+    },
+    /* 公共收尾：清场 -> 建 mesh（+ 线框）-> 刷新标签/分析/取景 */
+    _installMesh(geo, wireGeo, tris){
+      [...this._group.children].forEach(c=>{ this._group.remove(c); this._disposeObj(c); });
+      const mesh=new THREE.Mesh(geo, this.partMaterial(null));
+      if(wireGeo){
+        const wire=new THREE.LineSegments(wireGeo,
           new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
         mesh.userData.wire=wire; mesh.add(wire);
-        this._group.add(mesh); this._wire=wire;
-        this._meshes=[mesh]; this._mesh=mesh;
-        // 换回整件网格时清掉分件状态，避免两套对象同时存在
-        this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
-        this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
-        this.meshTri=tris;
-        const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
-        this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面）';
-        this.isProxy=false; this.loading=false;
-        this.collectMeshes(mesh);   // 触发分析计算
-        this.fitReal(mesh);
-        this.applyLook();           // 套用当前材质/配色（半透明模式也一并生效）
-        if(this.realSnap){ URL.revokeObjectURL(this.realSnap); this.realSnap=null; }
-        return true;
-      }catch(e){ console.error('[CadViewer] mesh parse fail:', e); return false; }
+        this._wire=wire;
+      }else{ mesh.userData.wire=null; this._wire=null }
+      this._group.add(mesh);
+      this._meshes=[mesh]; this._mesh=mesh;
+      // 换回整件网格时清掉分件状态，避免两套对象同时存在
+      this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
+      this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
+      this.meshTri=tris;
+      const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
+      this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面）';
+      this.isProxy=false; this.loading=false;
+      this.collectMeshes(mesh);   // 触发分析计算
+      this.fitReal(mesh);
+      this.applyLook();           // 套用当前材质/配色（半透明模式也一并生效）
+      if(this.realSnap){ URL.revokeObjectURL(this.realSnap); this.realSnap=null }
+      return true;
     },
     /* ==================== 零件 / 图层 ==================== */
     hx(v){ return '#'+('000000'+((v>>>0)&0xffffff).toString(16)).slice(-6) },

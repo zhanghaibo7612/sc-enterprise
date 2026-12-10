@@ -258,34 +258,99 @@ def is_alias_wire(name):
     return os.path.splitext(name or "")[1].lower() in (".wire", ".als")
 
 
-def _alias_worker(src_path, out_stl, tol=0.5):
+def alias_tol():
+    """Alias 三角化容差（mm，弦高）。越小曲面越细腻、面数越多。
+
+    0.01mm 对 4.3m 的车身约 67 万面，视觉上与 CATIA 高质量显示一致；
+    可用环境变量 ALIAS_TOL 覆盖（如 0.05 换更快的加载）。
+    """
+    try:
+        return float(os.environ.get("ALIAS_TOL", "0.01"))
+    except (TypeError, ValueError):
+        return 0.01
+
+
+def _srcinfo_path(stl_path):
+    return stl_path + ".srcinfo"
+
+
+def cache_valid(stl_path, src_path):
+    """缓存是否可用于当前源文件/当前精度设置。"""
+    if not os.path.exists(stl_path) or stl_triangle_count(stl_path) <= 0:
+        return False
+    if is_alias_wire(src_path):
+        try:
+            with open(_srcinfo_path(stl_path), "r", encoding="utf-8") as f:
+                first = f.readline().strip()      # 第一行 = 本次请求的容差
+                return abs(float(first) - alias_tol()) < 1e-9
+        except Exception:
+            return False
+    return True
+
+
+def _write_srcinfo(stl_path, tol_req, tol_used=None):
+    """记录本次请求的容差（第一行）与实际使用的容差（第二行，超大模型会自动放宽）。"""
+    try:
+        with open(_srcinfo_path(stl_path), "w", encoding="utf-8") as f:
+            f.write("%.6f\n%.6f\n" % (float(tol_req), float(tol_used if tol_used else tol_req)))
+    except Exception:
+        pass
+
+
+def _alias_worker(src_path, out_stl, tol=None):
     """子进程：AlToObj 把 WIRE 转成带三角面的 OBJ，trimesh 清理离群点后导出 STL。"""
+    import math
     import shutil
     import tempfile
     import numpy as np
+
+    tol_req = alias_tol() if tol is None else float(tol)
+    tol_used = tol_req
 
     altobj = find_altobj()
     if not altobj:
         print("Alias AlToObj.exe not found; set ALIAS_ALTOBJ env", file=sys.stderr)
         return 2
 
+    # 面数上限：超大装配按 0.01mm 细分会到几百万面，浏览器扛不住。
+    # 超出后按 sqrt(面数比) 放宽容差重转一次（弦高与面数近似成平方反比）。
+    max_tris = int(os.environ.get("CAD_MAX_TRIS", "1600000"))
+
     work = tempfile.mkdtemp(prefix="alias_wire_")
     obj_path = os.path.join(work, "mesh.obj")
-    try:
-        # -u 2 毫米；-t 细分容差（越小面越多，0.5 对本模型约 98 万面）
+
+    def _tessellate(t):
+        """跑一次 AlToObj，返回 trimesh 网格；失败返回 None。"""
+        if os.path.exists(obj_path):
+            try:
+                os.remove(obj_path)
+            except Exception:
+                pass
         cmd = [altobj, "-i", os.path.abspath(src_path),
-               "-o", obj_path, "-u", "2", "-t", str(tol)]
+               "-o", obj_path, "-u", "2", "-t", str(t)]
         proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True,
-                              encoding="utf-8", errors="ignore", timeout=600)
+                              encoding="utf-8", errors="ignore", timeout=900)
         if proc.returncode != 0 or not os.path.exists(obj_path) or os.path.getsize(obj_path) < 100:
             print("AlToObj failed rc=%s %s" % (proc.returncode, (proc.stderr or "")[-300:]), file=sys.stderr)
-            return 3
-
+            return None
         import trimesh
         mesh = trimesh.load(obj_path, force="mesh", process=False)
         if not hasattr(mesh, "faces") or len(mesh.faces) == 0:
             print("AlToObj produced no triangles (NURBS-only OBJ?)", file=sys.stderr)
-            return 4
+            return None
+        return mesh
+
+    try:
+        mesh = _tessellate(tol_used)
+        if mesh is None:
+            return 3
+        if len(mesh.faces) > max_tris:
+            new_tol = round(tol_used * math.sqrt(len(mesh.faces) / float(max_tris)) * 1.05, 4)
+            print("too dense: %d tris > %d, retessellate with tol=%.4f"
+                  % (len(mesh.faces), max_tris, new_tol), file=sys.stderr)
+            mesh2 = _tessellate(new_tol)
+            if mesh2 is not None:
+                mesh, tol_used = mesh2, new_tol
 
         # Alias OBJ 常混入 NaN / ±3e38 等脏顶点：按 IQR 过滤离群点
         v = np.asarray(mesh.vertices, dtype=float)
@@ -308,7 +373,8 @@ def _alias_worker(src_path, out_stl, tol=0.5):
 
         mesh.export(out_stl)
         n = stl_triangle_count(out_stl)
-        print("alias wire -> %d triangles" % n)
+        _write_srcinfo(out_stl, tol_req, tol_used)
+        print("alias wire -> %d triangles (tol %.4f)" % (n, tol_used))
         return 0 if n > 0 else 7
     except subprocess.TimeoutExpired:
         print("AlToObj timeout", file=sys.stderr)
@@ -331,7 +397,7 @@ def convert_to_stl(src_path, out_stl, timeout=300):
         return False, "源文件不存在", -1
     if os.path.exists(out_stl):
         n = stl_triangle_count(out_stl)
-        if n > 0:
+        if n > 0 and cache_valid(out_stl, src_path):
             return True, "cached", n
 
     os.makedirs(os.path.dirname(os.path.abspath(out_stl)), exist_ok=True)
@@ -360,8 +426,7 @@ if __name__ == "__main__":
         sys.exit(_worker_main(sys.argv[2], sys.argv[3],
                               timeout=int(os.environ.get("CAD_TIMEOUT", "300"))))
     if len(sys.argv) >= 4 and sys.argv[1] == "--worker-alias":
-        tol = float(os.environ.get("ALIAS_TOL", "0.5"))
-        sys.exit(_alias_worker(sys.argv[2], sys.argv[3], tol=tol))
+        sys.exit(_alias_worker(sys.argv[2], sys.argv[3], tol=alias_tol()))
     if len(sys.argv) == 3 and sys.argv[1] == "--probe":
         ok, msg, n = convert_to_stl(sys.argv[2],
                                     os.path.splitext(sys.argv[2])[0] + "__mesh.stl")
