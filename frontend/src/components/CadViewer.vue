@@ -170,7 +170,7 @@
             <div class="an-row"><span>体积</span><b>{{ fmt(analysis.volume) }} mm³</b></div>
             <div class="an-row"><span>质心</span><b class="an-mono">{{ fmt(analysis.center.x) }}, {{ fmt(analysis.center.y) }}, {{ fmt(analysis.center.z) }}</b></div>
           </div>
-          <div class="an-note"><i class="el-icon-info"></i> {{ isProxy ? '代理几何数据，仅供演示' : '基于模型三角网格计算' }}，缩放后为场景单位</div>
+          <div class="an-note"><i class="el-icon-info"></i> {{ isProxy ? '代理几何数据，仅供演示' : (analysis.zUp ? '按原始 CAD 坐标（Z 向上）计算，单位 mm' : '基于模型三角网格计算，单位 mm') }}</div>
           <button class="an-export" @click="exportReport"><i class="el-icon-download"></i> 导出分析报告</button>
         </div>
         <div v-else class="cmp-empty">模型解析中…</div>
@@ -386,6 +386,7 @@ export default {
     /* 根据扩展名选择真实解析器 */
     loadModel(group){
       this.clearSelection();
+      this._zUp = false;                  // 直读 STL/OBJ/PLY 不做轴向转换；专有格式转换时会置 true
       const ext = this.ext(), url = this.fileUrl(this.asset) + '&v=' + Date.now();
       const finish = (obj, isReal) => {
         this._group.add(obj); this._wire = obj.userData && obj.userData.wire;
@@ -483,7 +484,15 @@ export default {
         const box=new THREE.Box3().setFromObject(this._group);
         const size=box.getSize(new THREE.Vector3());
         if(cw>0) centroid.multiplyScalar(1/cw);
-        this.analysis={ verts, tris, meshes:meshes.length, size, area, volume:Math.abs(vol), center:centroid };
+        // 几何在 applyMeshBuffer 里 rotateX(-90°) 从 CATIA 的 Z 向上转成了 three.js 的 Y 向上：
+        // 场景里 Y 是高度、Z 是宽度，直接用会得到「宽=车高、高=车宽」。
+        // 面板按原始 CAD 坐标报数（X 长 / Y 宽 / Z 高），这里换回去。
+        let dims=size.clone(), ctr=centroid.clone();
+        if(this._zUp){
+          dims.set(size.x, size.z, size.y);
+          ctr.set(centroid.x, -centroid.z, centroid.y);
+        }
+        this.analysis={ verts, tris, meshes:meshes.length, size:dims, area, volume:Math.abs(vol), center:ctr, zUp:!!this._zUp };
       }catch(e){ console.error('[CadViewer] analysis fail:',e); this.analysis=null }
     },
     fmt(v){ return Math.abs(v)>=1000 ? v.toFixed(0) : v.toFixed(2) },
@@ -577,7 +586,8 @@ export default {
         '【包围盒尺寸 mm】', '长 X：'+this.fmt(a.size.x), '宽 Y：'+this.fmt(a.size.y), '高 Z：'+this.fmt(a.size.z), '',
         '【物理属性】', '表面积 mm²：'+this.fmt(a.area), '体积 mm³：'+this.fmt(a.volume),
         '质心 (x,y,z)：'+this.fmt(a.center.x)+', '+this.fmt(a.center.y)+', '+this.fmt(a.center.z), '',
-        this.isProxy ? '注：代理几何数据，仅供演示' : '注：基于模型三角网格计算'
+        this.isProxy ? '注：代理几何数据，仅供演示'
+          : (a.zUp ? '注：基于模型三角网格计算，尺寸/质心已换算回原始 CAD 坐标（Z 向上）' : '注：基于模型三角网格计算，尺寸为场景坐标（Y 向上）')
       ];
       const blob=new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'});
       const url=URL.createObjectURL(blob), el=document.createElement('a');
@@ -1231,6 +1241,7 @@ export default {
         let geo=new STLLoader().parse(buf);
         // eDrawings 导出沿用 CATIA 的 Z 轴向上；three.js 是 Y 轴向上，转 -90° 让模型“立起来”
         geo.rotateX(-Math.PI/2);
+        this._zUp = true;   // 记下做过轴向转换，分析面板据此把尺寸换回 CAD 的 X/Y/Z
         // STL 是非索引几何，直接 computeVertexNormals 得到面法线（每个三角面一个明暗块=flat）。
         // 先按顶点位置合并再算法线得到平滑法线（smooth shading），消除“全是三角形”的观感。
         try{
