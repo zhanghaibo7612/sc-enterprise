@@ -35,6 +35,8 @@
       <button class="cv-tool" @click="resetView"><i class="el-icon-refresh"></i><div>重置视图</div><span class="hint">Home</span></button>
       <button class="cv-tool" :class="{on:viewCubeOn}" @click="viewCubeOn=!viewCubeOn"><i class="el-icon-cube"></i><div>ViewCube</div><span class="hint">视图操作</span></button>
       <button class="cv-tool" :class="{on:gridOn}" @click="toggleGrid"><i class="el-icon-menu"></i><div>栅格地板</div></button>
+      <button class="cv-tool" :class="{on:sectionOn}" @click="toggleSectionPanel"><i class="el-icon-scissors"></i><div>动态断面</div></button>
+      <button class="cv-tool" :class="{on:zebraOn}" @click="toggleZebra"><i class="el-icon-sort"></i><div>斑马纹</div></button>
       <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
     </div>
     <!-- 3D 视口 -->
@@ -44,6 +46,28 @@
         <div><b>平移:</b> Shift+鼠标左键</div>
         <div><b>缩放:</b> 鼠标滚轮</div>
       </div>
+      <!-- 动态断面控制台 -->
+      <div v-if="sectionPanelOn" class="cv-analysis-panel cv-section-panel">
+        <div class="an-head"><b>动态断面</b><i class="el-icon-close" @click="closeSectionPanel"></i></div>
+        <div class="an-body">
+          <div class="sec-row"><span>剖切轴</span>
+            <div class="sec-axes">
+              <button v-for="ax in ['X','Y','Z']" :key="ax" :class="{on:sectionAxis===ax}" @click="setSectionAxis(ax)">{{ ax }}</button>
+            </div>
+          </div>
+          <div class="sec-row"><span>位置</span><b class="sec-val">{{ sectionPos.toFixed(0) }} mm</b></div>
+          <input class="sec-range" type="range" :min="sectionMin" :max="sectionMax" step="1"
+                 v-model.number="sectionPos" @input="updateSection"/>
+          <div class="sec-row sec-actions">
+            <button @click="flipSection"><i class="el-icon-sort"></i> 翻转方向</button>
+            <button @click="resetSection"><i class="el-icon-refresh"></i> 复位</button>
+          </div>
+          <label class="sec-check"><input type="checkbox" v-model="sectionCap" @change="applyClip"/> 显示剖切框</label>
+          <p class="sec-tip">拖动滑块实时剖切模型；绿色边框标出切口平面位置。</p>
+        </div>
+      </div>
+      <!-- 斑马纹提示条 -->
+      <div v-if="zebraOn" class="cv-zebra-tip">斑马纹：按曲面法线生成明暗条带，用于检查曲面连续性 <i class="el-icon-close" @click="toggleZebra"></i></div>
       <div class="cv-format" v-if="formatTag">{{ formatTag }}</div>
       <div class="cv-sel-tip" v-if="selectInfo"><i class="el-icon-aim"></i> {{ selectInfo }}</div>
       <!-- 专有 CAD 解析等待态：只显示进度，不再画占位零件 -->
@@ -277,6 +301,11 @@ export default {
   props: { asset: Object, fileUrl: Function },
   data(){ return { shadeMode:1, viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
     shadeLabels:['线框','着色+线框','着色','半透明'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
+    /* 动态断面：裁剪平面 X/Y/Z + 位置(mm) + 方向 + 截面盖 */
+    sectionPanelOn:false, sectionOn:false, sectionAxis:'X', sectionPos:0,
+    sectionMin:-1000, sectionMax:1000, sectionFlip:false, sectionCap:true,
+    /* 斑马纹：按法线生成明暗条带，检查曲面连续性 */
+    zebraOn:false,
     /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
     partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
     partsBuild:null, matPreset:'white', partColorMode:'auto',
@@ -1337,6 +1366,111 @@ export default {
         .forEach(w=>{ if(w) w.visible = !hideWire });
       this.applyLook(); },
     toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
+
+    /* ==================== 动态断面 ====================
+       用 THREE.Plane 做实时裁剪：renderer.localClippingEnabled=true，材质挂
+       clippingPlanes。截面盖用一圈「封口」网格标出切口（stencil 太重，67 万面扛不住）。 */
+    toggleSectionPanel(){
+      this.sectionPanelOn=!this.sectionPanelOn;
+      if(this.sectionPanelOn){ if(!this.sectionOn) this.enableSection(); else this.updateSection() }
+      else this.disableSection();
+    },
+    closeSectionPanel(){
+      this.sectionPanelOn=false;
+      this.disableSection();   // 关闭面板 = 退出断面模式，模型恢复完整
+    },
+    enableSection(){
+      this.sectionOn=true;
+      if(!this._sectionPlane){
+        this._sectionPlane=new THREE.Plane(new THREE.Vector3(1,0,0),0);
+      }
+      if(!this._sectionCapMesh){
+        // 截面盖：只画剖切平面的矩形边框轮廓，不填充（不遮挡模型视线）
+        const g=new THREE.EdgesGeometry(new THREE.PlaneGeometry(1,1));
+        const m=new THREE.LineBasicMaterial({color:0x35b57f,transparent:true,opacity:.75,depthTest:false});
+        this._sectionCapMesh=new THREE.LineSegments(g,m);
+        this._sectionCapMesh.renderOrder=3;
+        this._scene.add(this._sectionCapMesh);
+      }
+      if(this._renderer) this._renderer.localClippingEnabled=true;
+      this._sectionPlaneVis=this._sectionCapMesh;
+      this.calcSectionRange();
+      this.updateSection();
+    },
+    disableSection(){
+      this.sectionOn=false;
+      if(this._sectionPlaneVis) this._sectionPlaneVis.visible=false;
+      this.applyClip();
+    },
+    calcSectionRange(){
+      // 取模型包围盒（分件模式用整件几何），按当前轴的 CAD 坐标给滑块定范围
+      const geo=this._fullGeo||(this._mesh&&this._mesh.geometry);
+      if(!geo) return;
+      if(!geo.boundingBox) geo.computeBoundingBox();
+      const bb=geo.boundingBox; if(!bb) return;
+      const i=this.sectionAxis==='X'?0:(this.sectionAxis==='Y'?2:1); // STL 已 rotateX(-90)：Y↔Z
+      const lo=bb.min.getComponent(i), hi=bb.max.getComponent(i);
+      this.sectionMin=Math.floor(lo-5); this.sectionMax=Math.ceil(hi+5);
+      this.sectionPos=Math.round((lo+hi)/2);
+    },
+    setSectionAxis(ax){
+      this.sectionAxis=ax; this.calcSectionRange(); this.updateSection();
+    },
+    flipSection(){ this.sectionFlip=!this.sectionFlip; this.updateSection() },
+    resetSection(){ this.sectionFlip=false; this.calcSectionRange(); this.updateSection() },
+    updateSection(){
+      if(!this.sectionOn||!this._sectionPlane) return;
+      const sign=this.sectionFlip?-1:1;
+      // three.js 场景是 Y-up；CAD 的 X/Y/Z 对应场景的 X/Z/Y（STL 已转 -90°）
+      const n=new THREE.Vector3();
+      if(this.sectionAxis==='X') n.set(sign,0,0);
+      else if(this.sectionAxis==='Y') n.set(0,0,sign);   // CAD Y -> 场景 Z
+      else n.set(0,sign,0);                              // CAD Z -> 场景 Y
+      // 裁剪平面：保留 normal·p + constant > 0 的部分
+      this._sectionPlane.normal.copy(n);
+      this._sectionPlane.constant=-this.sectionPos*n.dot(n);
+      // 截面盖平面放在剖切位置，法线朝向相机侧
+      const cap=this._sectionCapMesh;
+      if(cap){
+        cap.visible=this.sectionPanelOn && this.sectionCap;
+        const size=Math.max(this.sectionMax-this.sectionMin,300)*1.6;
+        cap.geometry.dispose(); cap.geometry=new THREE.EdgesGeometry(new THREE.PlaneGeometry(size,size));
+        cap.position.copy(n.clone().multiplyScalar(this.sectionPos));
+        // 平面默认法线 +Z，旋到裁剪法线方向
+        cap.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),n);
+      }
+      this.applyClip();
+    },
+    applyClip(){
+      const planes=this.sectionOn?[this._sectionPlane]:[];
+      const set=m=>{ if(!m)return; m.clippingPlanes=planes; m.needsUpdate=true };
+      if(this.parts.length||this._frag){
+        this.parts.forEach(p=>{const e=this._partMap&&this._partMap[p.id];if(e)set(e.mesh.material)});
+        if(this._frag)set(this._frag.mesh.material);
+      }else{
+        (this._meshes||[]).forEach(o=>{if(o.isMesh)set(o.material)});
+      }
+      if(this._sectionCapMesh) this._sectionCapMesh.visible=this.sectionOn&&this.sectionPanelOn&&this.sectionCap;
+    },
+
+    /* ==================== 斑马纹 ====================
+       基于世界法线在屏幕空间的投影做明暗条带（类似 CATIA/UG 的斑马纹），
+       用来肉眼检查曲面 G0/G1 连续性：条纹在接缝处断开=不连续，转折=曲率突变。 */
+    toggleZebra(){
+      this.zebraOn=!this.zebraOn;
+      if(this._renderer) this._renderer.localClippingEnabled=true;
+      const set=m=>{
+        if(!m||!m.isMeshStandardMaterial)return;
+        m.userData.zebra=this.zebraOn;
+        m.needsUpdate=true;
+      };
+      if(this.parts.length||this._frag){
+        this.parts.forEach(p=>{const e=this._partMap&&this._partMap[p.id];if(e)set(e.mesh.material)});
+        if(this._frag)set(this._frag.mesh.material);
+      }else{
+        (this._meshes||[]).forEach(o=>{if(o.isMesh)set(o.material)});
+      }
+    },
     fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
     resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
     isoView(){ this._sph.set(this._home.r||95, 0.9553, Math.PI/4); this.applyCam(this._camera) },
@@ -1442,6 +1576,46 @@ export default {
         this._aliasSnapTimer=setTimeout(wait,500);
       };
       wait();
+    },
+    /* 导出当前 WebGL 画面作为素材缩略图（批量渲染脚本调用）。
+       参考站点是上传时用 Alias 离线渲染一张模型图存 OSS；我们复用已加载的
+       CVM1 网格，用 three.js 渲染一帧回传服务端保存。 */
+    exportThumbnail(){
+      const r=this._renderer, sc=this._scene, cam=this._camera;
+      if(!r||!cam||!this._mesh){ return Promise.reject(new Error('模型尚未就绪')) }
+      const prevBg=sc.background, prevGrid=this._grid?this._grid.visible:null;
+      const prevPos=cam.position.clone(), prevQuat=cam.quaternion.clone(), prevTarget=this._target&&this._target.clone();
+      const dpr=r.getPixelRatio();
+      const oldW=r.domElement.width/dpr, oldH=r.domElement.height/dpr;  // CSS 逻辑尺寸
+      // 参考站点的缩略图：浅灰背景 + 居中整车铺满画面，无栅格
+      sc.background=new THREE.Color(0xdcdfe4);
+      if(this._grid) this._grid.visible=false;
+      let dataUrl=null;
+      try{
+        // 临时把画布设成 760x512，用等轴测相机对准包围盒，让模型占满画面
+        r.setSize(760,512,false);
+        const box=new THREE.Box3().setFromObject(this._mesh);
+        const c=box.getCenter(new THREE.Vector3()), size=box.getSize(new THREE.Vector3());
+        const radius=Math.max(size.x,size.y,size.z)/2||1;
+        const tmp=new THREE.PerspectiveCamera(cam.fov,760/512,cam.near,cam.far);
+        tmp.position.set(c.x+radius*1.9, c.y+radius*1.35, c.z+radius*1.9);
+        tmp.lookAt(c); tmp.updateMatrixWorld();
+        r.render(sc,tmp);
+        dataUrl=r.domElement.toDataURL('image/png');
+      }catch(e){}
+      // 恢复查看器：尺寸、背景、栅格、相机
+      try{ r.setSize(oldW,oldH,false) }catch(e){}
+      sc.background=prevBg;
+      if(this._grid && prevGrid!==null) this._grid.visible=prevGrid;
+      cam.position.copy(prevPos); cam.quaternion.copy(prevQuat);
+      if(this._target && prevTarget) this._target.copy(prevTarget);
+      try{ cam.updateMatrixWorld(); r.render(sc,cam) }catch(e){}
+      if(!dataUrl) return Promise.reject(new Error('canvas 导出失败'));
+      const tok=localStorage.getItem('orange_token')||'';
+      return fetch(`/api/asset-server/asset/${this.asset.id}/thumbnail/render`,{
+        method:'POST', headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},
+        body:JSON.stringify({png:dataUrl})
+      }).then(async res=>{ const j=await res.json().catch(()=>({})); if(!res.ok) throw new Error(j.detail||'保存失败'); return j });
     },
     /* ===== 真实网格：eDrawings 把专有格式转成 STL，three.js 实时渲染（可旋转/缩放/测量/分析） ===== */
     loadRealMesh(refresh, silent){
@@ -1596,6 +1770,7 @@ export default {
       this.collectMeshes(mesh);   // 触发分析计算
       this.fitReal(mesh);
       this.applyLook();           // 套用当前材质/配色（半透明模式也一并生效）
+      if(this.sectionOn) this.calcSectionRange(), this.updateSection();  // 断面跟随新模型
       if(this.realSnap){ URL.revokeObjectURL(this.realSnap); this.realSnap=null }
       return true;
     },
@@ -1643,13 +1818,46 @@ export default {
     },
     /* 自动分件色：黄金角取色，相邻零件颜色差异大又不会太艳 */
     partAutoColor(i){ const c=new THREE.Color(); c.setHSL(((i*137.508)%360)/360, .62, .52); return c.getHex() },
+    /* 给材质注入斑马纹 shader：用世界法线 y 分量做周期条带。
+       userData.zebra 切换时 needsUpdate=true 触发重编译，customProgramCacheKey 区分两态。 */
+    _installZebra(mat){
+      mat.userData.zebra=false;
+      mat.onBeforeCompile=(shader)=>{
+        shader.vertexShader=shader.vertexShader
+          .replace('#include <common>','#include <common>\nvarying vec3 vWNormal;\nvarying vec3 vViewDir;')
+          .replace('#include <worldpos_vertex>',
+            `#include <worldpos_vertex>
+             vWNormal=normalize(mat3(modelMatrix)*objectNormal);
+             vViewDir=normalize(cameraPosition-(modelMatrix*vec4(transformed,1.0)).xyz);`);
+        shader.fragmentShader=shader.fragmentShader
+          .replace('#include <common>','#include <common>\nvarying vec3 vWNormal;\nvarying vec3 vViewDir;\nuniform float uZebra;')
+          .replace('#include <dithering_fragment>',
+            `#include <dithering_fragment>
+             if(uZebra>0.5){
+               // 经典 CAD 斑马纹：法线与视线夹角决定条带，曲面朝向连续变化时条纹平滑流动
+               float c=abs(dot(normalize(vWNormal),normalize(vViewDir)));
+               float t=acos(clamp(c,0.0,1.0))*32.0;
+               float w=fwidth(t)*1.0+0.25;
+               float zebra=smoothstep(-w,w,sin(t));
+               vec3 zc=mix(vec3(0.18,0.20,0.24),vec3(0.93,0.94,0.97),zebra);
+               gl_FragColor.rgb=zc;
+             }`);
+        shader.uniforms.uZebra={value:mat.userData.zebra?1:0};
+        mat.userData.zebraShader=shader;
+      };
+      mat.customProgramCacheKey=()=> 'zebra-'+(mat.userData.zebra?'1':'0');
+    },
     partMaterial(p){
       const preset=this.matPresets[this.matPreset]||this.matPresets.white;
       const xray=this.shadeMode===3;
-      return new THREE.MeshStandardMaterial({
+      const mat=new THREE.MeshStandardMaterial({
         color:this.effColorHex(p), metalness:preset.metalness, roughness:preset.roughness,
         envMap:preset.metalness>.3?(this._envTex||null):null, envMapIntensity:preset.envInt||1,
         side:THREE.DoubleSide, transparent:xray, opacity:xray?.34:1, depthWrite:!xray });
+      this._installZebra(mat);
+      mat.userData.zebra=this.zebraOn;
+      if(this.sectionOn && this._sectionPlane) mat.clippingPlanes=[this._sectionPlane];
+      return mat;
     },
     /* 外观统一刷新：材质预设 + 配色模式 + 半透明 X-ray */
     applyLook(){
@@ -2069,6 +2277,10 @@ export default {
 .cmp-foot span:first-child{cursor:pointer;color:#ff8a8a}
 .cmp-foot span:first-child:hover{color:#ff5a5a}
 .cv-analysis-panel{position:absolute;right:16px;top:16px;width:258px;background:rgba(28,30,33,.94);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden}
+.an-head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid #303236;font-size:12px;color:#e4e6ea}
+.an-head b{font-weight:600}
+.an-head i{cursor:pointer;color:#8b9199;font-size:14px}
+.an-head i:hover{color:#fff}
 .an-body{max-height:calc(100vh - 190px);overflow-y:auto}
 .an-group{padding:9px 12px;border-bottom:1px solid #303236}
 .an-gt{font-size:10px;color:#35b57f;margin-bottom:6px;font-weight:600}
@@ -2078,6 +2290,25 @@ export default {
 .an-note{font-size:10px;color:#767c85;line-height:1.5;padding:9px 12px}
 .an-note i{margin-right:4px}
 .an-export{display:block;width:calc(100% - 24px);margin:0 12px 12px;background:#2e9d6e;border:none;color:#fff;padding:8px 0;border-radius:3px;cursor:pointer;font-size:11px;font-weight:600}
+/* 动态断面 */
+.cv-section-panel{right:16px;left:auto}
+.sec-row{display:flex;align-items:center;justify-content:space-between;padding:9px 12px 4px;font-size:11px;color:#9aa0a8}
+.sec-row span{min-width:50px}
+.sec-val{color:#35b57f;font-family:monospace;font-weight:600}
+.sec-axes{display:flex;gap:4px}
+.sec-axes button{padding:3px 12px;background:#33363b;border:1px solid #45484d;border-radius:3px;color:#c5c9cf;font-size:11px;cursor:pointer}
+.sec-axes button.on{background:#35b57f;color:#0f1012;border-color:#35b57f;font-weight:700}
+.sec-range{display:block;width:calc(100% - 24px);margin:4px 12px 8px;accent-color:#35b57f}
+.sec-actions{gap:6px;padding-top:6px}
+.sec-actions button{flex:1;padding:6px 4px;background:#33363b;border:1px solid #45484d;border-radius:3px;color:#c5c9cf;font-size:10px;cursor:pointer}
+.sec-actions button:hover{background:#3d4046;border-color:#5a5e64}
+.sec-check{display:flex;align-items:center;gap:6px;padding:4px 12px 8px;font-size:11px;color:#9aa0a8;cursor:pointer}
+.sec-check input{accent-color:#35b57f}
+.sec-tip{margin:0;padding:0 12px 10px;font-size:10px;color:#767c85;line-height:1.5}
+/* 斑马纹提示 */
+.cv-zebra-tip{position:absolute;left:50%;transform:translateX(-50%);bottom:16px;background:rgba(28,30,33,.92);border:1px solid #5a5e64;border-radius:4px;padding:6px 12px;font-size:11px;color:#d5d8dc;display:flex;align-items:center;gap:10px;z-index:5}
+.cv-zebra-tip i{cursor:pointer;color:#8b9199}
+.cv-zebra-tip i:hover{color:#fff}
 .an-export:hover{background:#35b57f}
 /* ---- 零件 / 图层面板（左侧，与右侧测量/分析面板对称） ---- */
 .cv-parts-panel{position:absolute;left:16px;top:16px;width:286px;background:rgba(28,30,33,.95);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden;display:flex;flex-direction:column;max-height:calc(100vh - 172px)}
