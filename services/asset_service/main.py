@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Depends, Header, Body, UploadFile, File, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from shared import common as C
 from shared.storage import get_storage, LOCAL_ROOT
@@ -114,6 +114,21 @@ def asset_file(key:str,u=Depends(auth)):
 def presign(data:dict=Body(...),u=Depends(auth)):
     key=data.get("key","")
     return {"upload":storage.presign_upload(key),"download":storage.presign_download(key),"backend":type(storage).__name__}
+
+# ---------- 素材卡片缩略图（快，只读缓存/本地转换，不触发 eDrawings 慢渲染） ----------
+@app.get("/api/asset-server/asset/{aid}/thumbnail")
+def asset_thumbnail(aid:int,u=Depends(auth)):
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: src=None   # MinIO：没有本地路径，仍返回类型图标
+    try:
+        import thumbnail as TH
+        p=TH.make_thumbnail(src,row["object_key"],row["file_type"] or "",row["name"] or "")
+    except Exception:
+        p=None
+    if not p or not os.path.exists(p): return Response(status_code=204)
+    return FileResponse(p,media_type="image/png",headers={"Cache-Control":"no-cache"})
 
 # ---------- eDrawings 本地渲染接入（CATPart / CATProduct / WIRE 等专有格式） ----------
 SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "snapshots")

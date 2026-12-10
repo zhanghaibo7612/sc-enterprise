@@ -138,8 +138,7 @@
         <div class="cell" v-for="a in filtered" :key="a.id" :class="{sel:current&&current.id===a.id}"
              @click="select(a)" @dblclick="preview(a)" @contextmenu.prevent="openCtx(a,$event)">
           <div class="thumb">
-            <img :src="fileUrl(a)" :alt="a.name" v-if="a.file_type==='image'"/>
-            <div v-else class="ph" :class="'ft-'+a.file_type"><i :class="a.file_type==='video'?'el-icon-video-camera':(a.file_type==='audio'?'el-icon-headset':(a.file_type==='model'||a.file_type==='catpart'?'el-icon-cube':'el-icon-document'))"></i></div>
+            <img :src="thumbUrl(a)" :alt="a.name"/>
             <span class="badge">{{ fmtBadge(a) }}</span>
           </div>
           <div class="name" :title="a.name">{{ a.name }}</div>
@@ -156,7 +155,7 @@
       <div class="rp-chip">🗂 云文件预览</div>
       <template v-if="current">
         <div class="rp-block">当前文件基本信息 <i class="el-icon-arrow-down"></i></div>
-        <div class="rp-thumb" v-if="current.file_type==='image'"><img :src="fileUrl(current)"/></div>
+        <div class="rp-thumb"><img :src="thumbUrl(current)"/></div>
         <div class="rp-rows">
           <div class="rp-row"><span>文件数据量</span><b>{{ filtered.length }} 条 / 库内 {{ assets.length }}</b></div>
           <div class="rp-row"><span>大小</span><b>{{ fmtSize(current.size) }}</b></div>
@@ -213,6 +212,8 @@
 import { mapState, mapActions } from 'vuex'
 import CadViewer from '@/components/CadViewer.vue'
 import MediaViewer from '@/components/MediaViewer.vue'
+// 缩略图 URL 的版本号：每次打开页面都变，避免浏览器缓存住旧的占位图
+const THUMB_V = Date.now()
 export default {
   name: 'Assets',
   components: { CadViewer, MediaViewer },
@@ -302,6 +303,12 @@ export default {
   methods: {
     ...mapActions('asset', ['loadAssets','loadFolders','updateAsset','deleteAsset','upload','addShare']),
     fileUrl(a) { return `/api/asset-server/asset/file?key=${a.object_key}&token=${encodeURIComponent(localStorage.getItem('orange_token')||'')}` },
+    /* 图片（尤其 SVG）浏览器能直接渲染原图，比服务端缩略图更清晰；其余走缩略图接口 */
+    thumbUrl(a) {
+      if (a.file_type === 'image') return this.fileUrl(a)
+      // ?v 用页面加载时间戳破浏览器对旧缩略图的 HTTP 缓存（缩略图内容由服务端按 mtime 缓存）
+      return `/api/asset-server/asset/${a.id}/thumbnail?v=${THUMB_V}&token=${encodeURIComponent(localStorage.getItem('orange_token')||'')}`
+    },
     fmtBadge(a){ if(a.file_type==='video')return 'VIDEO'; if(a.file_type==='audio')return 'AUDIO';
       if(a.file_type==='model'||a.file_type==='catpart'){
         const ext=(a.name||'').split('.').pop().toUpperCase();
@@ -489,7 +496,7 @@ export default {
 .cell{cursor:pointer}
 .cell .thumb{position:relative;height:112px;background:#f2f3f5;border:1px solid #eceef1;border-radius:2px;overflow:hidden;display:flex;align-items:center;justify-content:center}
 .cell.sel .thumb{outline:2px solid #35b57f;outline-offset:1px}
-.thumb img{max-width:100%;max-height:100%;object-fit:contain}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .ph{font-size:36px;color:#fff}
 .ft-video{width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#7c5cff,#5ac2f0)}
 .ft-audio{width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#3b82f6,#1d4ed8)}
@@ -505,8 +512,8 @@ export default {
 .rp-chip{background:#f0f2f5;border:1px solid #e6e9ed;border-radius:3px;padding:6px 10px;color:#5a6168;font-size:11px;margin-bottom:14px}
 .rp-block{color:#8a9098;font-size:11px;margin:14px 0 8px;border-bottom:1px solid #eceef1;padding-bottom:5px}
 .rp-block .rp-add{cursor:pointer;float:right;color:#35b57f}
-.rp-thumb{background:#f5f6f8;border:1px solid #eceef1;border-radius:3px;height:220px;display:flex;align-items:center;justify-content:center;margin-bottom:4px}
-.rp-thumb img{max-width:100%;max-height:100%;object-fit:contain}
+.rp-thumb{background:#f5f6f8;border:1px solid #eceef1;border-radius:3px;height:220px;display:flex;align-items:center;justify-content:center;margin-bottom:4px;overflow:hidden}
+.rp-thumb img{width:100%;height:100%;object-fit:cover}
 .rp-rows{margin:8px 0}
 .rp-row{display:flex;justify-content:space-between;padding:5px 0;color:#8a9098;font-size:11px}
 .rp-row b{color:#2b2f33;font-weight:600;max-width:150px;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
