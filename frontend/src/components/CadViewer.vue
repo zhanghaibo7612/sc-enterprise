@@ -1558,6 +1558,13 @@ export default {
     },
     /* 公共收尾：清场 -> 建 mesh（+ 线框）-> 刷新标签/分析/取景 */
     _installMesh(geo, wireGeo, tris, patch, nFace){
+      // 分件模式下换模型：整件网格被暂存着（不在场景里），geometry 在下面释放，
+      // 这里把它和线框/材质引用一起清掉，避免悬空引用
+      if(this._wholeMesh){
+        // 不在场景里（分件模式）时这里释放；在场景里的随后会被下面的清场统一释放
+        if(!this._group.children.includes(this._wholeMesh)) this._disposeObj(this._wholeMesh);
+        this._wholeMesh=null;
+      }
       // 上一份整件几何若已不在场景里（分件模式下换模型），这里顺手释放
       if(this._fullGeo && this._fullGeo!==geo &&
          !this._group.children.some(c=>c.geometry===this._fullGeo)) this._fullGeo.dispose();
@@ -1584,6 +1591,8 @@ export default {
       this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面'
         + (this._faceCount?(' / '+this._faceCount.toLocaleString()+' 个曲面'):'')+'）';
       this.isProxy=false; this.loading=false;
+      // 记下整件网格的原始标签，关闭零件面板时按这个还原
+      this._wholeFormatTag=this.formatTag;
       this.collectMeshes(mesh);   // 触发分析计算
       this.fitReal(mesh);
       this.applyLook();           // 套用当前材质/配色（半透明模式也一并生效）
@@ -1593,8 +1602,34 @@ export default {
     /* ==================== 零件 / 图层 ==================== */
     hx(v){ return '#'+('000000'+((v>>>0)&0xffffff).toString(16)).slice(-6) },
     toggleParts(){
-      this.partsMode=!this.partsMode;
-      if(this.partsMode && this.partsState==='idle') this.loadParts(false);
+      if(this.partsMode){
+        // 关闭面板：还原成拆分前的整件白模，保留当前镜头视角
+        this.partsMode=false;
+        this.restoreWholeMesh();
+      } else {
+        this.partsMode=true;
+        if(this.partsState==='idle') this.loadParts(false);
+      }
+    },
+    /* 退出零件模式：把暂存的整件网格放回场景，清掉分件与着色，回到白模初始外观。
+       不动相机 —— 用户在分件模式里转过的视角原样保留。 */
+    restoreWholeMesh(){
+      if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
+      this.clearSelection();
+      // 释放分件（整件网格在 buildParts 里是移出场景而非释放，可以直接拿回来）
+      if(this._partGroup){ this._disposeObj(this._partGroup); this._group.remove(this._partGroup) }
+      this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
+      this.parts=[]; this.fragCount=0; this.fragFaces=0; this.fragHidden=false; this.fragColor=null;
+      this.partSel=''; this.partsState='idle'; this.partsBuild=null; this.partsError='';
+      this.matPreset='white'; this.partColorMode='auto';
+      if(this._wholeMesh){
+        if(!this._group.children.includes(this._wholeMesh)) this._group.add(this._wholeMesh);
+        this._mesh=this._wholeMesh; this._meshes=[this._wholeMesh];
+        this._wire=this._wholeMesh.userData.wire||null; this._wires=[]; this._edgeSets=null;
+        this.formatTag=this._wholeFormatTag||this.formatTag;
+        this.collectMeshes(this._wholeMesh);
+        this.applyLook();
+      }
     },
     setPreset(k){ this.matPreset=k; this.applyLook() },
     setColorMode(m){ this.partColorMode=m; this.applyLook() },
@@ -1654,6 +1689,8 @@ export default {
       const namesP=this.fetchPartNames();
       Promise.all([namesP, fetch(url,{headers:{Authorization:'Bearer '+tok}})])
         .then(async ([names, r])=>{
+          // 面板已在下载途中被关掉：别再构建分件，否则关了面板模型却变成分件着色
+          if(!this.partsMode) return;
           if(r.status===409) throw new Error('真实网格还没转换完成，等「真实网格」就绪后再拆分');
           if(!r.ok){
             // 服务端把失败原因放在 JSON 的 msg 里，透出来比只显示 HTTP 500 有用得多
@@ -1684,14 +1721,13 @@ export default {
       if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
       this.clearSelection();
       // 清掉整件网格/旧分件（此时是替换关系，不是叠加）
-      // 整件几何要留给「面」拾取，只释放它的线框/材质等渲染资源
+      // 整件网格先移出场景但**不释放**：关闭零件面板时要原样还原成白模；
+      // 它的几何 _fullGeo 同时供「面」拾取用，材质/线框也一并留着
       const keep=this._fullGeo;
       [...this._group.children].forEach(c=>{
         this._group.remove(c);
-        if(c.geometry===keep){
-          c.children.slice().forEach(k=>this._disposeObj(k));
-          if(c.material&&c.material.dispose) c.material.dispose();
-        } else this._disposeObj(c);
+        if(c.geometry===keep) this._wholeMesh=c;
+        else this._disposeObj(c);
       });
       this._wire=null; this._wires=[]; this._mesh=null; this._meshes=[]; this._edgeSets=null;
       const inner=new THREE.Group(); this._group.add(inner); this._partGroup=inner;
