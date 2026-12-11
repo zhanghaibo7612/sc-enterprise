@@ -511,6 +511,44 @@ def _alias_worker(src_path, out_stl, tol=None):
             on_plane |= (tri[:, :, ax] == 0).all(axis=1)
         if med > 0:
             keep &= ~(on_plane & (emax > med * 20))
+        # 5) 巨型假面片（Urus 的主要残影）：tessellation 失败的曲面会被 AlToObj 换成
+        #    世界原点附近的一团占位几何（坐标是 0/±5/±10/±17.6 这类整数格点），再把这团
+        #    占位和真实车身缝成一群「扇形大三角面」——只有一个顶点在原点附近，另外两个
+        #    甩到车头和车尾。Urus 实测只占约两成面数，却占几乎全部面积，渲染出来就是从
+        #    车身横向射出、铺满整个视口的大薄片，模型被衬托成一个小点。
+        #    判据分两层，都要求「至少一个顶点在原点占位簇附近，且最长边远大于正常网格」：
+        #      a. 单面：最长边 > 5% 包围盒对角线
+        #      b. 整片曲面：中位边长 > 1.8% 对角线、且九成以上三角形都挂着原点簇 → 整组剔除
+        #    第 4 条只能清「三顶点严格落坐标平面」的盖板，挡不住这种斜着甩出去的扇形。
+        gp = safe[vgood]
+        diag = float(np.linalg.norm(gp.max(axis=0) - gp.min(axis=0))) or 1.0
+        near = np.linalg.norm(tri, axis=2).min(axis=1) < diag * 0.08
+        if diag > 0:
+            # 门槛必须按「模型对角线」定，不能按「全局中位边长 × 常数」：0.01mm 弦高下
+            # 整车中位边长只有 0.24，8 倍才 2mm，会把正常粗网格曲面一起删掉（实测删掉
+            # 93% 面积、车头车尾整块消失）。占位假面片的边长是 25~270，正常曲面的粗面
+            # 最多到 1.3% 对角线，取 5% 一刀切得干净。
+            far = emax > diag * 0.05
+            hole = near & far
+            if len(g):
+                gid, inv = np.unique(g, return_inverse=True)
+                cnt = np.bincount(inv).astype(np.float64)
+                near_frac = np.bincount(inv, weights=near.astype(np.float64)) / cnt
+                order = np.argsort(inv, kind="stable")
+                bnd = np.concatenate(([0], np.cumsum(cnt.astype(np.int64))))
+                med_g = np.array([float(np.median(emax[order[bnd[k]:bnd[k + 1]]]))
+                                  if bnd[k + 1] > bnd[k] else 0.0 for k in range(len(gid))])
+                # 整片曲面都是占位：中位边长 > 1.8% 对角线（正常粗面 ≤1.3%）
+                # 且九成以上三角形都挂着原点簇
+                bad = (cnt >= 3) & (med_g > diag * 0.018) & (near_frac > 0.8)
+                if bad.any():
+                    hole |= bad[inv]
+            n_hole = int(hole.sum())
+            if n_hole:
+                print("drop %d 巨型假面片 / %d 曲面（%.1f%% 面积）"
+                      % (n_hole, int(np.unique(g[hole]).size),
+                         100.0 * area2[hole].sum() / max(area2.sum(), 1e-9)), file=sys.stderr)
+            keep &= ~hole
         f = f[keep]
         g = g[keep]
         if len(f) == 0:

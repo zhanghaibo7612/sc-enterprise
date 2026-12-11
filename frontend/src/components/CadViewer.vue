@@ -47,8 +47,8 @@
         <div><b>缩放:</b> 鼠标滚轮</div>
       </div>
       <!-- 断面 / 剖切控制台（动态断面 + 视觉剖切 + 持久断面） -->
-      <div v-if="sectionPanelOn" class="cv-analysis-panel cv-section-panel">
-        <div class="an-head"><b>断面 / 剖切</b><i class="el-icon-close" @click="closeSectionPanel"></i></div>
+      <div v-if="sectionPanelOn" class="cv-analysis-panel cv-section-panel" :style="panelStyle('sec')">
+        <div class="an-head" @mousedown="startPanelDrag($event,'sec')"><b>断面 / 剖切</b><i class="el-icon-close" @click="closeSectionPanel"></i></div>
         <div class="an-body">
           <div class="sec-row"><span>剖切轴</span>
             <div class="sec-axes">
@@ -79,8 +79,8 @@
         </div>
       </div>
       <!-- 斑马纹控制台（横向 / 纵向 / 双向） -->
-      <div v-if="zebraOn" class="cv-analysis-panel cv-zebra-panel">
-        <div class="an-head"><b>斑马纹</b><i class="el-icon-close" @click="toggleZebra"></i></div>
+      <div v-if="zebraOn" class="cv-analysis-panel cv-zebra-panel" :style="panelStyle('zebra')">
+        <div class="an-head" @mousedown="startPanelDrag($event,'zebra')"><b>斑马纹</b><i class="el-icon-close" @click="toggleZebra"></i></div>
         <div class="an-body">
           <div class="sec-row"><span>方向</span>
             <div class="sec-chips">
@@ -172,8 +172,8 @@
              :style="{left:previewPx.x+'px',top:previewPx.y+'px'}">{{ previewText }}</div>
       </div>
       <!-- 测量面板：对齐 CATIA「测量间距」对话框（选择模式1/2 + 计算模式 + 结果 + 保持测量） -->
-      <div v-if="measureMode" class="cv-analysis-panel cv-measure-panel">
-        <div class="an-head"><b>测量间距</b><i class="el-icon-close" @click="toggleMeasure"></i></div>
+      <div v-if="measureMode" class="cv-analysis-panel cv-measure-panel" :style="panelStyle('meas')">
+        <div class="an-head" @mousedown="startPanelDrag($event,'meas')"><b>测量间距</b><i class="el-icon-close" @click="toggleMeasure"></i></div>
         <div class="an-body mp-body">
           <div class="mp-field"><label>选择模式 1</label>
             <select v-model="selMode1"><option v-for="m in selModes" :key="m.v" :value="m.v">{{ m.label }}</option></select>
@@ -211,8 +211,8 @@
         </div>
       </div>
       <!-- 分析面板 -->
-      <div v-if="analysisMode" class="cv-analysis-panel">
-        <div class="cmp-head"><b>模型分析</b><span class="cmp-close" @click="toggleAnalysis">退出 ×</span></div>
+      <div v-if="analysisMode" class="cv-analysis-panel" :style="panelStyle('ana')">
+        <div class="cmp-head" @mousedown="startPanelDrag($event,'ana')"><b>模型分析</b><span class="cmp-close" @click="toggleAnalysis">退出 ×</span></div>
         <div v-if="analysis" class="an-body">
           <div class="an-group"><div class="an-gt">几何统计</div>
             <div class="an-row"><span>顶点数</span><b>{{ analysis.verts.toLocaleString() }}</b></div>
@@ -235,8 +235,8 @@
         <div v-else class="cmp-empty">模型解析中…</div>
       </div>
       <!-- 零件 / 图层面板：连通块分件树 + 逐件着色/隐藏 + 材质外观 -->
-      <div v-if="partsMode" class="cv-parts-panel">
-        <div class="cmp-head"><b>零件 / 图层</b><span class="cmp-close" @click="toggleParts">收起 ×</span></div>
+      <div v-if="partsMode" class="cv-parts-panel" :style="panelStyle('parts')">
+        <div class="cmp-head" @mousedown="startPanelDrag($event,'parts')"><b>零件 / 图层</b><span class="cmp-close" @click="toggleParts">收起 ×</span></div>
 
         <div class="pp-look">
           <div class="pp-row"><span class="pp-lb">材质</span>
@@ -1506,19 +1506,60 @@ export default {
       this.applyLook(); },
     toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
 
+    /* ==================== 浮动面板拖动 ====================
+       CATIA 的「测量间距」对话框可以随手拖到不挡模型的位置，这里同款处理：
+       按住面板标题栏拖动，位置记在 this._panelPos[key] 里，面板关闭再打开
+       还在原处。拖动过程中直接改 DOM style（不走 Vue 渲染），松手才落记录。 */
+    panelStyle(key){
+      const p=this._panelPos&&this._panelPos[key];
+      return p?{ left:p.x+'px', top:p.y+'px', right:'auto', bottom:'auto' }:{};
+    },
+    startPanelDrag(ev,key){
+      if(ev.button!==0) return;
+      const el=ev.currentTarget&&ev.currentTarget.parentElement;
+      const host=this.$refs.vp;
+      if(!el||!host) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const r=el.getBoundingClientRect(), hr=host.getBoundingClientRect();
+      const offX=ev.clientX-r.left, offY=ev.clientY-r.top;
+      const move=e=>{
+        let x=e.clientX-hr.left-offX, y=e.clientY-hr.top-offY;
+        x=Math.max(2,Math.min(hr.width-r.width-2,x));
+        y=Math.max(2,Math.min(hr.height-Math.min(r.height,hr.height-4),y));
+        el.style.left=x+'px'; el.style.top=y+'px';
+        el.style.right='auto'; el.style.bottom='auto';
+        this._panelPos[key]={x,y};
+      };
+      const up=()=>{
+        document.removeEventListener('mousemove',move);
+        document.removeEventListener('mouseup',up);
+        document.body.style.userSelect='';
+      };
+      if(!this._panelPos) this._panelPos={};
+      document.addEventListener('mousemove',move);
+      document.addEventListener('mouseup',up);
+      document.body.style.userSelect='none';
+    },
+
     /* ==================== 断面 / 剖切 ====================
        三件事彼此独立，可任意组合：
        - 视觉剖切 clipOn：THREE.Plane 裁掉一半模型，看内部结构
        - 截面线 showLine：网格∩平面逐三角面求交，画的是**真实轮廓**，不是包围盒
        - 截面面 showFace：stencil 计数法填充实体断面，观感同 CATIA 的切口
        persist 打开时收起面板不撤断面，下次点开接着调。 */
+    /* 工具栏按钮就是「选中 / 取消」，语义跟「零件 / 图层」勾选一致：
+       点一下选中→开面板并剖切；再点一下取消→面板收起、裁剪面撤销、断面线/面/框
+       全部隐藏，模型回到原始样子。若还想「收起面板但保留断面」，用面板右上角的 ×
+       配合「持久断面」开关（那是收起，不是取消）。 */
     toggleSectionPanel(){
-      this.sectionPanelOn=!this.sectionPanelOn;
-      if(this.sectionPanelOn){
-        if(!this.sectionOn) this.enableSection(); else this.refreshSection();
-      }else if(!this.sectionPersist){
+      if(this.sectionOn || this.sectionPanelOn){
+        this.sectionPanelOn=false;
         this.disableSection();
+        return;
       }
+      this.sectionPanelOn=true;
+      this.enableSection();
     },
     closeSectionPanel(){
       this.sectionPanelOn=false;
@@ -1547,6 +1588,8 @@ export default {
     },
     disableSection(){
       this.sectionOn=false;
+      this.sectionFlip=false;
+      this.sectionOutlineTris=0;
       if(this._sectionFill) this._sectionFill.visible=false;
       if(this._sectionFrame) this._sectionFrame.visible=false;
       if(this._sectionOutline) this._sectionOutline.visible=false;
@@ -1862,18 +1905,35 @@ export default {
        用来肉眼检查曲面 G0/G1 连续性：条纹在接缝处断开=不连续，转折=曲率突变。 */
     toggleZebra(){
       this.zebraOn=!this.zebraOn;
-      if(this._renderer) this._renderer.localClippingEnabled=true;
-      const set=m=>{
-        if(!m||!m.isMeshStandardMaterial)return;
-        m.userData.zebra=this.zebraOn;
-        m.needsUpdate=true;
+      this.applyZebra();
+    },
+    /* 开关同步到场景里所有 Standard 材质：优先改 uZebra uniform（不重编译，
+       取消的瞬间条纹就消失、颜色/光照完全恢复）；材质还没编译过（没有
+       zebraShader）时退回 needsUpdate，让 onBeforeCompile 注入时带对初值。 */
+    applyZebra(){
+      const on=this.zebraOn, seen=new Set();
+      const hit=m=>{
+        if(!m) return;
+        const list=Array.isArray(m)?m:[m];
+        list.forEach(mm=>{
+          if(!mm||!mm.isMeshStandardMaterial||seen.has(mm.uuid)) return;
+          seen.add(mm.uuid);
+          mm.userData.zebra=on;
+          const s=mm.userData.zebraShader;
+          if(s&&s.uniforms&&s.uniforms.uZebra) s.uniforms.uZebra.value=on?1:0;
+          else mm.needsUpdate=true;
+        });
       };
-      if(this.parts.length||this._frag){
-        this.parts.forEach(p=>{const e=this._partMap&&this._partMap[p.id];if(e)set(e.mesh.material)});
-        if(this._frag)set(this._frag.mesh.material);
-      }else{
-        (this._meshes||[]).forEach(o=>{if(o.isMesh)set(o.material)});
-      }
+      const walk=o=>{
+        if(!o) return;
+        if(o.material) hit(o.material);
+        if(o.children&&o.children.length) o.children.forEach(walk);
+      };
+      walk(this._mesh);
+      (this._meshes||[]).forEach(walk);
+      if(this._frag) walk(this._frag.mesh);
+      this.parts.forEach(p=>{ const e=this._partMap&&this._partMap[p.id]; if(e) walk(e.mesh) });
+      if(this._renderer) this._renderer.localClippingEnabled=true;
     },
     fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
     resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
@@ -2730,7 +2790,9 @@ export default {
 .cmp-tip em{display:inline-block;margin-left:6px;padding:1px 5px;background:#35b57f;color:#fff;border-radius:3px;font-style:normal;font-size:9px}
 .cmp-hv{display:flex;gap:10px;padding:6px 12px;font-size:10px;color:#8a8f98;border-bottom:1px solid #33363a}
 .cmp-hv b{color:#ffd166;font-family:monospace;font-weight:600}
-.cmp-head{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border-bottom:1px solid #3a3d41;font-size:12px}
+.cmp-head{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border-bottom:1px solid #3a3d41;font-size:12px;cursor:move;user-select:none}
+.cmp-head:active{cursor:grabbing}
+.cmp-close{cursor:pointer}
 .cmp-head b{font-weight:600}
 .cmp-close{cursor:pointer;color:#9aa0a8;font-size:11px}
 .cmp-close:hover{color:#ff5a5a}
@@ -2749,7 +2811,9 @@ export default {
 .cmp-foot span:first-child{cursor:pointer;color:#ff8a8a}
 .cmp-foot span:first-child:hover{color:#ff5a5a}
 .cv-analysis-panel{position:absolute;right:16px;top:16px;width:258px;background:rgba(28,30,33,.94);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden}
-.an-head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid #303236;font-size:12px;color:#e4e6ea}
+.an-head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid #303236;font-size:12px;color:#e4e6ea;cursor:move;user-select:none}
+.an-head i{cursor:pointer}
+.an-head:active{cursor:grabbing}
 .an-head b{font-weight:600}
 .an-head i{cursor:pointer;color:#8b9199;font-size:14px}
 .an-head i:hover{color:#fff}
