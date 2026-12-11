@@ -11,7 +11,8 @@ from shared import common as C
 from shared.storage import get_storage, LOCAL_ROOT
 
 app = FastAPI(title="Orange asset-service", version="1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+                   expose_headers=["X-Mesh-Format","X-Mesh-Tol","X-Mesh-Cache","X-Triangles"])
 storage = get_storage()
 
 SCHEMA = """
@@ -254,18 +255,29 @@ def _purge_mesh_caches(row, stl_out):
     _clean_parts_junk(row)
 
 
+def _mesh_tol(stl_out):
+    """读 srcinfo 第二行（实际使用的容差 mm）；没有则返回 0 表示不适用。"""
+    try:
+        with open(stl_out + ".srcinfo", "r", encoding="utf-8") as f:
+            f.readline(); return float(f.readline().strip() or 0)
+    except Exception:
+        return 0.0
+
+
 def _mesh_response(row, stl_out):
     """优先返回 CVM1（前端零解析、法线保硬边）；生成失败则退回 STL。"""
+    tol = _mesh_tol(stl_out)
+    hdr = {"X-Mesh-Tol": ("%.4f" % tol) if tol > 0 else ""}
     try:
         prep = _ensure_prepared(row, stl_out)
         return FileResponse(prep, media_type="application/octet-stream",
-                            headers={"X-Mesh-Format": "cvm1", "X-Mesh-Cache": "hit"})
+                            headers={"X-Mesh-Format": "cvm1", "X-Mesh-Cache": "hit", **hdr})
     except Exception as e:
         import cad_mesh_bridge as MB
         n = MB.stl_triangle_count(stl_out)
         return FileResponse(stl_out, media_type="model/stl",
                             headers={"X-Mesh-Format": "stl", "X-Mesh-Cache": "hit",
-                                     "X-Triangles": str(n), "X-Prep-Error": str(e)[:120]})
+                                     "X-Triangles": str(n), "X-Prep-Error": str(e)[:120], **hdr})
 def _mesh_convert_worker(aid, src, out):
     """后台线程：子进程执行 eDrawings -> STL，完成后更新任务状态。"""
     import cad_mesh_bridge as MB
