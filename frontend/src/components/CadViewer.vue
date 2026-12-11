@@ -78,6 +78,12 @@
           <p class="sec-tip">{{ sectionOutlineTris>0 ? ('截面轮廓 '+sectionOutlineTris+' 段') : '拖动滑块实时剖切；关掉「视觉剖切」只留截面线/面，模型不被切掉。' }}</p>
         </div>
       </div>
+      <!-- 持久断面：面板收起后断面仍在，给个可见的"保持中"指示和一键还原入口 -->
+      <div v-if="sectionOn && !sectionPanelOn && sectionPersist" class="cv-sec-badge"
+           title="断面保持中：点文字重新打开面板，点 × 还原模型">
+        <span @click="toggleSectionPanel"><i class="el-icon-scissors"></i> 断面保持中 · 调整</span>
+        <i class="el-icon-close" @click="disableSection"></i>
+      </div>
       <!-- 斑马纹控制台（横向 / 纵向 / 双向） -->
       <div v-if="zebraOn" class="cv-analysis-panel cv-zebra-panel" :style="panelStyle('zebra')">
         <div class="an-head" @mousedown="startPanelDrag($event,'zebra')"><b>斑马纹</b><i class="el-icon-close" @click="toggleZebra"></i></div>
@@ -1548,11 +1554,17 @@ export default {
        - 截面线 showLine：网格∩平面逐三角面求交，画的是**真实轮廓**，不是包围盒
        - 截面面 showFace：stencil 计数法填充实体断面，观感同 CATIA 的切口
        persist 打开时收起面板不撤断面，下次点开接着调。 */
-    /* 工具栏按钮就是「选中 / 取消」，语义跟「零件 / 图层」勾选一致：
-       点一下选中→开面板并剖切；再点一下取消→面板收起、裁剪面撤销、断面线/面/框
-       全部隐藏，模型回到原始样子。若还想「收起面板但保留断面」，用面板右上角的 ×
-       配合「持久断面」开关（那是收起，不是取消）。 */
+    /* 工具栏按钮的三种状态：
+       ① 断面未开 → 开启断面 + 打开面板
+       ② 断面开着但面板收起（持久断面）→ 重新打开面板继续调，不打断剖切
+       ③ 断面开着且面板也开着 → 取消选中：收面板、撤裁剪、藏断面辅助，模型还原
+       想「收起面板但保留断面」用面板右上角 ×（由「持久断面」开关控制）。 */
     toggleSectionPanel(){
+      if(this.sectionOn && !this.sectionPanelOn){
+        this.sectionPanelOn=true;
+        if(!this.sectionOutlineTris) this.refreshSection();
+        return;
+      }
       if(this.sectionOn || this.sectionPanelOn){
         this.sectionPanelOn=false;
         this.disableSection();
@@ -2828,6 +2840,11 @@ export default {
 .an-export{display:block;width:calc(100% - 24px);margin:0 12px 12px;background:#2e9d6e;border:none;color:#fff;padding:8px 0;border-radius:3px;cursor:pointer;font-size:11px;font-weight:600}
 /* 动态断面 */
 .cv-section-panel{right:16px;left:auto}
+.cv-sec-badge{position:absolute;right:16px;bottom:16px;z-index:5;display:flex;align-items:center;gap:12px;padding:7px 10px;background:rgba(28,30,33,.94);border:1px solid #35b57f;border-radius:4px;font-size:11px;color:#7fe7b6;box-shadow:0 4px 14px rgba(0,0,0,.3)}
+.cv-sec-badge span{cursor:pointer}
+.cv-sec-badge span:hover{color:#fff}
+.cv-sec-badge i{cursor:pointer;color:#8b9199}
+.cv-sec-badge i:hover{color:#fff}
 .sec-row{display:flex;align-items:center;justify-content:space-between;padding:9px 12px 4px;font-size:11px;color:#9aa0a8}
 .sec-row span{min-width:50px}
 .sec-val{color:#35b57f;font-family:monospace;font-weight:600}
