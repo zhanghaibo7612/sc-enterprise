@@ -20,6 +20,8 @@
     f4[3*V]  normals
     u32[I]   indices
     u32[E]   edges（成对的顶点索引，用于画「真正的硬边」线框）
+    u32[T]   patch（v2 起，每个三角面属于哪个 CAD 曲面）
+    u32[2Q]  quadEdges（v3 起，相邻共面三角配对后的四边形外框边，画方形/NURBS 近似线框）
 
 用法
 ----
@@ -36,7 +38,8 @@ import numpy as np
 from cad_parts import read_binary_stl, weld_faces, _find
 
 MAGIC = b"CVM1"
-FORMAT_VERSION = 2       # v2：追加 u32[nTri] 的 CAD 面编号
+FORMAT_VERSION = 4       # v4：追加 f4[6*nCoarseSeg] 的稀疏曲面网格（NURBS 等参线近似）
+QUAD_COS = 0.985         # ≈10°：三角对跨对角线二面角小于它才配成四边形
 DEFAULT_ANGLE = 34.0     # 二面角超过该值视为硬边（度）
 DEFAULT_STITCH = 0.25    # 相邻曲面片视觉缝合半径（mm）
 
@@ -119,6 +122,105 @@ def _weld_unique(flat, decimals=3):
     return pos, inv.astype(np.int64)
 
 
+def build_quad_edges(faces, ni, f1, f2, v1, v2, cos, grp, nvert, cos_thr=QUAD_COS):
+    """把细分的三角网重新配成四边形，返回四边形网格的边（成对顶点索引）。
+
+    Alias/CATIA 的 NURBS 曲面 tessellation 后都是三角面，但每块曲面内部其实是
+    规则的四边形网格沿对角线切成两半。把共享对角线且几乎共面（二面角 <10°）、
+    又属于同一平滑组的两个三角面重新配对，丢掉对角线只画外框，线框就恢复成
+    "方形" 网格——这是从三角汤能还原出的最接近原始 NURBS 控制网的显示方式。
+
+    每个三角面最多配一次：候选按共面程度排序后贪心挑选，几何运算全部向量化，
+    Python 循环只做「这个面用没用过」的标记。
+    """
+    ntri = len(faces)
+    if not ntri:
+        return np.zeros(0, dtype=np.uint32)
+    cand = (cos > cos_thr) & (grp[f1] == grp[f2])
+    if not cand.any():
+        return np.zeros(0, dtype=np.uint32)
+    # 候选保持原始面序（不要按 cos 排序！）：Alias 是按行栅格化输出三角面的，
+    # 面序近似空间行序，前端才能按 stride 抽出一个整齐的方形网而不是随机散点。
+    a_f = f1[cand]; b_f = f2[cand]
+    av = v1[cand]; bv = v2[cand]
+
+    # 两个三角面各自不在共享边上的那个顶点（转成新顶点索引）
+    def third_new(fs, u, w):
+        mask = (faces[fs] != u[:, None]) & (faces[fs] != w[:, None])
+        return ni[fs, np.argmax(mask, axis=1)]
+
+    ta = third_new(a_f, av, bv)
+    tb = third_new(b_f, av, bv)
+    # 共享边两端在新顶点编号里的索引（同一平滑组里两面用的是同一个新顶点）
+    va = ni[a_f, np.argmax(faces[a_f] == av[:, None], axis=1)]
+    vb = ni[a_f, np.argmax(faces[a_f] == bv[:, None], axis=1)]
+
+    used = np.zeros(ntri, dtype=bool)
+    e0, e1 = [], []
+    for k in range(len(a_f)):
+        fa, fb = int(a_f[k]), int(b_f[k])
+        if used[fa] or used[fb]:
+            continue
+        used[fa] = used[fb] = True
+        x, y, z, w = int(ta[k]), int(va[k]), int(tb[k]), int(vb[k])
+        # 四边形的四条外框边，共享对角线 (va,vb) 不画
+        e0.extend((x, y, z, w)); e1.extend((y, z, w, x))
+    if not e0:
+        return np.zeros(0, dtype=np.uint32)
+    # 按配对顺序输出，每 4 条边是一个完整四边形——前端可以按 stride 抽样出
+    # 稀疏但整齐的方形网。去重会打乱顺序，细网格上比多画几条重复边更糟。
+    return np.column_stack([e0, e1]).reshape(-1).astype(np.uint32)
+
+
+def build_coarse_grid(pos, faces, patch, cells=16, min_faces=24, max_patches=240):
+    """给每个较大的 CAD 曲面拟合一张稀疏四边形网（NURBS 等参线近似）。
+
+    0.01mm 弦高下真实三角只有零点几毫米，把每片四边形都画出来是一团绿雾，按面序
+    抽样也只是散点。这里对每张曲面做 PCA 取主方向，把顶点投影到 UV 平面后栅格化，
+    相邻栅格连横线/竖线——正好像 CATIA 里 NURBS 曲面的等参线网，一眼能看出曲面
+    分块和走向。返回线段端点坐标（CAD 毫米），不依赖顶点索引，分件模式也能画。
+    """
+    nface = int(patch.max()) + 1 if len(patch) else 0
+    if not nface:
+        return np.zeros(0, dtype=np.float32)
+    sizes = np.bincount(patch, minlength=nface)
+    order = np.argsort(-sizes)[:max_patches]
+    segs = []
+    for pid in order:
+        if sizes[pid] < min_faces:
+            continue
+        vid = np.unique(faces[patch == pid].reshape(-1))
+        pts = pos[vid].astype(np.float64)
+        if len(pts) < 12:
+            continue
+        ctr = pts.mean(axis=0)
+        x = pts - ctr
+        eigval, eigvec = np.linalg.eigh(x.T @ x / len(x))
+        ax = eigvec[:, np.argsort(eigval)[::-1][:2]]
+        u, v = x @ ax[:, 0], x @ ax[:, 1]
+        du, dv = u.max() - u.min(), v.max() - v.min()
+        if du < 1e-6 or dv < 1e-6:
+            continue
+        iu = np.clip(np.round((u - u.min()) / du * (cells - 1)).astype(int), 0, cells - 1)
+        iv = np.clip(np.round((v - v.min()) / dv * (cells - 1)).astype(int), 0, cells - 1)
+        acc = np.zeros((cells, cells, 3), dtype=np.float64)
+        cnt = np.zeros((cells, cells), dtype=np.int32)
+        np.add.at(acc, (iu, iv), x)
+        np.add.at(cnt, (iu, iv), 1)
+        occ = cnt > 0
+        for axis in (0, 1):
+            a, b = (occ[:-1, :], occ[1:, :]) if axis == 0 else (occ[:, :-1], occ[:, 1:])
+            ii, jj = np.nonzero(a & b)
+            for i, j in zip(ii, jj):
+                p0 = ctr + acc[i, j] / cnt[i, j]
+                p1 = ctr + (acc[i + 1, j] if axis == 0 else acc[i, j + 1]) / (
+                    cnt[i + 1, j] if axis == 0 else cnt[i, j + 1])
+                segs.append((p0, p1))
+        if len(segs) > 120000:
+            break
+    return np.asarray(segs, dtype=np.float32).reshape(-1, 3) if segs else np.zeros(0, dtype=np.float32)
+
+
 def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT_STITCH, verbose=False):
     t0 = time.time()
     _, verts = read_binary_stl(stl_path)
@@ -197,7 +299,8 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     flatkey = key.reshape(-1)
     ukey, ninv = np.unique(flatkey, return_inverse=True)
     new_pos = pos[(ukey % nv)]
-    new_idx = ninv.reshape(-1, 3).astype(np.uint32)
+    ni = ninv.reshape(-1, 3)                    # 老面角 -> 新顶点索引
+    new_idx = ni.astype(np.uint32)
     nv2 = len(ukey)
 
     # 法线：组内该顶点所有相邻面法线累加（面积加权）再归一化
@@ -221,14 +324,17 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
             idxs = np.nonzero(cand)[0]
             stitched = _stitch_normals(new_nrm, new_pos, idxs, stitch_tol)
 
-    # --- 硬边线：两侧各取自己那条副本，避免线穿曲面 ------------------------
-    hidx = np.nonzero(hard)[0]
+    # --- 边线：硬边 + 曲面片边界 ------------------------------------------
+    # 参考 CATIA 的「着色 + 边线」：车身面板的分界（引擎盖/车门/翼子板）来自
+    # Alias 的 NURBS 曲面分组，属于不同曲面的共享边就是面板缝，必须画出来。
+    # 只看二面角会漏掉「相邻但共面」的曲面片，模型就成了没有分件线的塑料壳。
+    seam = grp[f1] != grp[f2]
+    hidx = np.nonzero(hard | seam)[0]
     if len(hidx):
         hf1 = f1[hidx]
         hf2 = f2[hidx]
         hv1 = v1[hidx]
         hv2 = v2[hidx]
-        ni = ninv.reshape(-1, 3)
         i1a = ni[hf1, np.argmax(faces[hf1] == hv1[:, None], axis=1)]
         i1b = ni[hf1, np.argmax(faces[hf1] == hv2[:, None], axis=1)]
         i2a = ni[hf2, np.argmax(faces[hf2] == hv1[:, None], axis=1)]
@@ -237,20 +343,27 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     else:
         edges = np.zeros(0, dtype=np.uint32)
 
+    # --- 四边形网格线：三角两两配对还原 NURBS 的规则方形控制网 -------------
+    qedges = build_quad_edges(faces, ni, f1, f2, v1, v2, cos, grp, nv2)
+    coarse = build_coarse_grid(pos, faces, patch)
+
     meta = {
         "version": FORMAT_VERSION, "tris": int(ntri), "verts": int(nv2),
-        "edges": int(len(edges) // 2), "angle": angle_deg, "faces": nface,
+        "edges": int(len(edges) // 2), "quadEdges": int(len(qedges) // 2),
+        "coarseSegs": int(len(coarse) // 2),
+        "angle": angle_deg, "faces": nface,
         "stitch": stitch_tol, "stitched": int(stitched),
         "weld": decimals, "unit": "mm", "up": "Z",
         "cost": round(time.time() - t0, 2),
     }
     if verbose:
-        print("prep %s -> %d tris / %d verts / %d edge segs / %d faces in %.2fs"
-              % (os.path.basename(stl_path), ntri, nv2, len(edges) // 2, nface, time.time() - t0))
-    return meta, new_pos.astype(np.float32), new_nrm, new_idx, edges, patch
+        print("prep %s -> %d tris / %d verts / %d edge segs / %d quad segs / %d coarse segs / %d faces in %.2fs"
+              % (os.path.basename(stl_path), ntri, nv2, len(edges) // 2,
+                 len(qedges) // 2, len(coarse) // 2, nface, time.time() - t0))
+    return meta, new_pos.astype(np.float32), new_nrm, new_idx, edges, patch, qedges, coarse
 
 
-def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None):
+def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None, qedges=None, coarse=None):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     raw = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     raw += b" " * ((-len(raw)) % 4)
@@ -266,6 +379,10 @@ def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None):
         f.write(np.ascontiguousarray(edges, dtype="<u4").tobytes())
         if patch is not None:
             f.write(np.ascontiguousarray(patch, dtype="<u4").reshape(-1).tobytes())
+        if qedges is not None:
+            f.write(np.ascontiguousarray(qedges, dtype="<u4").tobytes())
+        if coarse is not None:
+            f.write(np.ascontiguousarray(coarse, dtype="<f4").tobytes())
     os.replace(tmp, path)
 
 
@@ -284,9 +401,9 @@ def cvm1_version(path):
 def prep_file(stl_path, out_bin=None, angle_deg=DEFAULT_ANGLE, stitch_tol=DEFAULT_STITCH, verbose=False):
     if out_bin is None:
         out_bin = os.path.splitext(stl_path)[0] + ".mesh.bin"
-    meta, pos, nrm, idx, edges, patch = build_mesh(stl_path, angle_deg=angle_deg,
-                                                   stitch_tol=stitch_tol, verbose=verbose)
-    write_cvm1(out_bin, meta, pos, nrm, idx, edges, patch)
+    meta, pos, nrm, idx, edges, patch, qedges, coarse = build_mesh(stl_path, angle_deg=angle_deg,
+                                                                  stitch_tol=stitch_tol, verbose=verbose)
+    write_cvm1(out_bin, meta, pos, nrm, idx, edges, patch, qedges, coarse)
     return meta, out_bin
 
 

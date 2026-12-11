@@ -37,6 +37,7 @@
       <button class="cv-tool" :class="{on:gridOn}" @click="toggleGrid"><i class="el-icon-menu"></i><div>栅格地板</div></button>
       <button class="cv-tool" :class="{on:sectionOn}" @click="toggleSectionPanel"><i class="el-icon-scissors"></i><div>动态断面</div></button>
       <button class="cv-tool" :class="{on:zebraOn}" @click="toggleZebra"><i class="el-icon-sort"></i><div>斑马纹</div></button>
+      <button class="cv-tool" :class="{on:quadOn}" @click="toggleQuad"><i class="el-icon-s-grid"></i><div>曲面网格</div><span class="hint">方形</span></button>
       <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
     </div>
     <!-- 3D 视口 -->
@@ -100,6 +101,10 @@
                  v-model.number="zebraFreq" @input="updateZebra"/>
           <p class="sec-tip">条纹在接缝处断开=曲面不连续，转折=曲率突变。双向同时给横向与纵向两组条纹。</p>
         </div>
+      </div>
+      <div v-if="quadOn" class="cv-quad-tip">
+        <span>方形网格 · NURBS 等参线近似</span>
+        <em>按曲面片拟合，非原始控制网</em>
       </div>
       <div class="cv-format" v-if="formatTag">{{ formatTag }}</div>
       <div class="cv-sel-tip" v-if="selectInfo"><i class="el-icon-aim"></i> {{ selectInfo }}</div>
@@ -339,7 +344,7 @@ const FORMAT_LABEL = { stl:'STL 实体网格', obj:'OBJ 网格', gltf:'glTF 场�
 export default {
   name: 'CadViewer',
   props: { asset: Object, fileUrl: Function },
-  data(){ return { shadeMode:1, viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
+  data(){ return { shadeMode:1, quadOn:false, quadStride:12, quadStrides:[32,12,4], viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
     shadeLabels:['线框','着色+线框','着色','半透明'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
     /* 断面 / 剖切：裁剪平面 X/Y/Z + 位置(mm) + 方向
        showLine=真实截面轮廓线（网格∩平面），showFace=stencil 填充的断面实体，
@@ -1947,6 +1952,62 @@ export default {
       this.parts.forEach(p=>{ const e=this._partMap&&this._partMap[p.id]; if(e) walk(e.mesh) });
       if(this._renderer) this._renderer.localClippingEnabled=true;
     },
+    /* ==================== 曲面网格（方形 / NURBS 近似） ====================
+       服务端预处理时把同一张 NURBS 曲面上、跨对角线且几乎共面的两片三角重新配成
+       四边形，只把外框写进 CVM1。这里按索引取顶点画成绿色线框，覆盖在着色模型上：
+       线是网格状而不是三角状，用来核对曲面分块/走向，最接近原始 NURBS 控制网。 */
+    toggleQuad(){
+      this.quadOn=!this.quadOn;
+      if(!this.quadOn){
+        if(this._quadOverlay) this._quadOverlay.visible=false;
+        return;
+      }
+      if(!this._quadOverlay) this._buildQuadOverlay();
+      if(this._quadOverlay){
+        this._quadOverlay.visible=true;
+      }else{
+        this.quadOn=false;
+        this.$message.warning('当前模型没有四边形网格数据，请重新生成网格缓存');
+      }
+    },
+    _buildQuadOverlay(){
+      let arr=null;
+      // 首选 v4 稀疏曲面网：后端按曲面 PCA 栅格化， line 端点已是 CAD 毫米坐标，
+      // 只需跟着几何一起做 rotateX(-90°) 的 Z-up→Y-up 变换。
+      const c=this._coarseGrid;
+      if(c&&c.length){
+        arr=new Float32Array(c.length);
+        for(let i=0;i<c.length;i+=3){
+          arr[i]=c[i]; arr[i+1]=c[i+2]; arr[i+2]=-c[i+1];
+        }
+      }else{
+        // 老缓存兜底：按面序抽稀真实四边形（每 8 个索引 = 一个方形）
+        const q=this._quadEdges, geo=this._fullGeo;
+        if(!q||!q.length||!geo||!geo.attributes.position) return;
+        const p=geo.attributes.position.array, stride=this.quadStride||12, out=[];
+        for(let k=0;k<q.length/8;k+=stride){
+          const b=k*8;
+          for(let j=0;j<8;j++){
+            const v=q[b+j]*3;
+            out.push(p[v],p[v+1],p[v+2]);
+          }
+        }
+        arr=new Float32Array(out);
+      }
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position',new THREE.BufferAttribute(arr,3));
+      const m=new THREE.LineSegments(g,new THREE.LineBasicMaterial({
+        color:0x5fe0a4, transparent:true, opacity:.75 }));
+      m.renderOrder=4; m.matrixAutoUpdate=false;
+      m.matrix.copy(this.pickMatrix()); m.matrixWorldNeedsUpdate=true;
+      this._scene.add(m);
+      this._quadOverlay=m;
+    },
+    setQuadStride(n){
+      this.quadStride=n;
+      if(this._quadOverlay){ this._scene.remove(this._quadOverlay); this._disposeObj(this._quadOverlay); this._quadOverlay=null }
+      if(this.quadOn) this._buildQuadOverlay();
+    },
     fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
     resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
     isoView(){ this._sph.set(this._home.r||95, 0.9553, Math.PI/4); this.applyCam(this._camera) },
@@ -2194,6 +2255,17 @@ export default {
         const ver=dv.getUint32(4,true);
         const nT=nI/3|0;
         const patch=(ver>=2 && meta.faces && off+nT*4<=buf.byteLength) ? new Uint32Array(buf.slice(off,off+nT*4)) : null;
+        if(patch) off+=nT*4;
+        // v3：四边形网格边（NURBS 三角化前的方形控制网），后端把相邻共面三角配对后写入
+        let qedges=null, coarse=null;
+        if(ver>=3 && meta.quadEdges && off+meta.quadEdges*8<=buf.byteLength){
+          qedges=new Uint32Array(buf.slice(off,off+meta.quadEdges*8));
+          off+=meta.quadEdges*8;
+        }
+        // v4：按曲面 PCA 栅格化的稀疏方形网（端点坐标，CAD mm）
+        if(ver>=4 && meta.coarseSegs && off+meta.coarseSegs*24<=buf.byteLength){
+          coarse=new Float32Array(buf.slice(off,off+meta.coarseSegs*24));
+        }
         const geo=new THREE.BufferGeometry();
         geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
         geo.setAttribute('normal',new THREE.BufferAttribute(nrm,3));
@@ -2210,11 +2282,14 @@ export default {
         }
         const tris=nI/3||meta.tris||0;
         if(!tris) return false;
-        return this._installMesh(geo, wireGeo, tris, patch, meta.faces||0);
+        return this._installMesh(geo, wireGeo, tris, patch, meta.faces||0, qedges, coarse);
       }catch(e){ console.warn('[CadViewer] CVM1 parse fail, fallback to STL:',e); return false }
     },
     /* 公共收尾：清场 -> 建 mesh（+ 线框）-> 刷新标签/分析/取景 */
-    _installMesh(geo, wireGeo, tris, patch, nFace){
+    _installMesh(geo, wireGeo, tris, patch, nFace, qedges, coarse){
+      // 换模型：上一份四边形网格线整体作废
+      if(this._quadOverlay){ this._scene.remove(this._quadOverlay); this._disposeObj(this._quadOverlay); this._quadOverlay=null }
+      this._quadEdges=qedges||null; this._coarseGrid=coarse||null; this.quadOn=false;
       // 分件模式下换模型：整件网格被暂存着（不在场景里），geometry 在下面释放，
       // 这里把它和线框/材质引用一起清掉，避免悬空引用
       if(this._wholeMesh){
@@ -2229,7 +2304,7 @@ export default {
       const mesh=new THREE.Mesh(geo, this.partMaterial(null));
       if(wireGeo){
         const wire=new THREE.LineSegments(wireGeo,
-          new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
+          new THREE.LineBasicMaterial({ color:0x22262b, transparent:true, opacity:.95 }));
         mesh.userData.wire=wire; mesh.add(wire);
         this._wire=wire;
       }else{ mesh.userData.wire=null; this._wire=null }
@@ -2247,7 +2322,8 @@ export default {
       const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
       this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面'
         + (this._faceCount?(' / '+this._faceCount.toLocaleString()+' 个曲面'):'')
-        + (this.meshTol>0?(' · 精度 '+String(+this.meshTol.toFixed(3))+' mm'):'')+'）';
+        + (this.meshTol>0?(' · 精度 '+String(+this.meshTol.toFixed(3))+' mm'):'')
+        + (this._quadEdges&&this._quadEdges.length?(' · 方形网 '+Math.round(this._quadEdges.length/4).toLocaleString()+' 段'):'')+'）';
       this.isProxy=false; this.loading=false;
       // 记下整件网格的原始标签，关闭零件面板时按这个还原
       this._wholeFormatTag=this.formatTag;
@@ -2479,7 +2555,7 @@ export default {
         }catch(e){ g.computeVertexNormals(); return g }
       };
       const edgeOf=(geo)=> new THREE.LineSegments(new THREE.EdgesGeometry(geo,32),
-        new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.85 }));
+        new THREE.LineBasicMaterial({ color:0x22262b, transparent:true, opacity:.95 }));
 
       let i=0;
       const step=()=>{
@@ -2525,7 +2601,7 @@ export default {
       let wire=null;
       if(total<150000){    // 碎片多为小件，边线意义不大且很慢，量大时跳过
         wire=new THREE.LineSegments(new THREE.EdgesGeometry(geo,32),
-          new THREE.LineBasicMaterial({ color:0x353b44, transparent:true, opacity:.8 }));
+          new THREE.LineBasicMaterial({ color:0x22262b, transparent:true, opacity:.92 }));
         wire.visible=this.shadeMode!==2; mesh.add(wire);
       }
       inner.add(mesh);
@@ -2863,6 +2939,10 @@ export default {
 .sec-check input{accent-color:#35b57f}
 .sec-tip{margin:0;padding:0 12px 10px;font-size:10px;color:#767c85;line-height:1.5}
 /* 斑马纹提示 */
+.cv-quad-tip{position:absolute;left:50%;transform:translateX(-50%);bottom:16px;z-index:5;display:flex;align-items:center;gap:8px;background:rgba(28,30,33,.92);border:1px solid #5a5e64;border-radius:4px;padding:6px 10px;font-size:11px;color:#d5d8dc}
+.cv-quad-tip button{padding:3px 10px;background:#33363b;border:1px solid #45484d;border-radius:3px;color:#c5c9cf;font-size:11px;cursor:pointer}
+.cv-quad-tip button.on{background:#2e9d6e;border-color:#35b57f;color:#fff}
+.cv-quad-tip em{color:#8b9199;font-style:normal;font-size:10px}
 .cv-zebra-tip{position:absolute;left:50%;transform:translateX(-50%);bottom:16px;background:rgba(28,30,33,.92);border:1px solid #5a5e64;border-radius:4px;padding:6px 12px;font-size:11px;color:#d5d8dc;display:flex;align-items:center;gap:10px;z-index:5}
 .cv-zebra-panel{right:16px;top:auto;bottom:16px}
 .cv-zebra-tip i{cursor:pointer;color:#8b9199}
