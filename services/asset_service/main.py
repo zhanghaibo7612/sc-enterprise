@@ -327,16 +327,20 @@ def asset_mesh(aid:int, refresh:int=0, u=Depends(auth)):
         _purge_mesh_caches(row, out)   # 旧精度/残留下次重转
 
     # 触发/查询后台转换
+    # 注意：任务状态是纯内存的，服务重启后 _MESH_JOBS 会丢，进程被杀时线程也会一起死，
+    # 于是可能残留一个永不推进的 "converting"。这里给 converting 加 8 分钟超时（转换
+    # 自身的子进程超时是 7 分钟），超时后视同僵尸任务重新排队，否则前端会一直转圈。
     job=_MESH_JOBS.get(aid)
-    if not job or job.get("status") in (None,"failed") and (time.time()-job.get("ts",0))>30:
-        if not job or job.get("status")!="converting":
-            _MESH_JOBS[aid]={"status":"converting","tri":-1,"msg":"已开始转换","ts":time.time()}
-            lock=_MESH_LOCKS.setdefault(out,__import__("threading").Lock())
-            def _go():
-                with lock:
-                    _mesh_convert_worker(aid, src, out)
-            __import__("threading").Thread(target=_go, daemon=True).start()
-            _log(u,"触发真实网格转换",row["name"])
+    stale = bool(job) and (time.time()-job.get("ts",0))>480
+    need_start = (not job) or stale or (job.get("status")=="failed" and (time.time()-job.get("ts",0))>30)
+    if need_start and (not job or job.get("status")!="converting" or stale):
+        _MESH_JOBS[aid]={"status":"converting","tri":-1,"msg":"已开始转换","ts":time.time()}
+        lock=_MESH_LOCKS.setdefault(out,__import__("threading").Lock())
+        def _go():
+            with lock:
+                _mesh_convert_worker(aid, src, out)
+        __import__("threading").Thread(target=_go, daemon=True).start()
+        _log(u,"触发真实网格转换",row["name"])
     job=_MESH_JOBS.get(aid) or {"status":"converting"}
     if job.get("status")=="ready" and os.path.exists(out):
         return _mesh_response(row, out)

@@ -28,3 +28,6 @@ frontend/dev.log
 Thumbs.db
 .idea/
 .vscode/
+
+# ---- 本机临时工作目录（截图、转换中间产物）----
+.workbuddy/

@@ -412,9 +412,11 @@ def _alias_worker(src_path, out_stl, tol=None):
         print("Alias AlToObj.exe not found; set ALIAS_ALTOBJ env", file=sys.stderr)
         return 2
 
-    # 面数上限：超大装配按 0.01mm 细分会到几百万面，浏览器扛不住。
+    # 面数上限：0.01mm 弦高下整车约 300~330 万面（Blazer 实测 328 万），
+    # 上限卡在 1.6M 会被迫放宽到 0.024mm，等于白丢精度。默认放到 360 万，
+    # 真遇到超大装配仍可用 CAD_MAX_TRIS 往下调。
     # 超出后按 sqrt(面数比) 放宽容差重转一次（弦高与面数近似成平方反比）。
-    max_tris = int(os.environ.get("CAD_MAX_TRIS", "1600000"))
+    max_tris = int(os.environ.get("CAD_MAX_TRIS", "3600000"))
 
     work = tempfile.mkdtemp(prefix="alias_wire_")
     obj_path = os.path.join(work, "mesh.obj")
@@ -453,27 +455,69 @@ def _alias_worker(src_path, out_stl, tol=None):
 
         v, f, g = got
 
-        # Alias OBJ 常混入 NaN / ±3e38 等脏顶点：按 IQR 过滤离群点
+        # Alias OBJ 常混入 NaN / ±3e38 等脏顶点，必须清掉，否则包围盒被撑到天文数字、
+        # 模型在视口里缩成一个点。清法分两级，都不能用 IQR：
+        #   教训（280M - ChevroletBlazerEV）：整车顶点在门槛/轮罩高度最密，z 的 q1=225、
+        #   q3=323、iqr=98，q3+5*iqr 只有 809mm —— 车顶/风挡（z≈1434）被当离群点整块
+        #   丢掉，网页里就成了「没顶没玻璃的敞篷车」。CAD 曲面到处是细长三角形，顶点
+        #   分布又稀疏又偏斜，统计式离群点检测天生不可靠。
         finite = np.isfinite(v).all(axis=1)
-        a = v[finite]
+        # 1) 绝对量级门槛 10km：任何零件都不会这么大，而 AlToObj 脏点动辄 1e24~1e38。
+        #    注意必须先过这道门槛再算百分位，否则百分位自己被脏点污染成 1e12
+        #    （Urus 实测 p99=3.8e12，等于没过滤）。
+        safe = np.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0)
+        gate = finite & (np.abs(safe) < 1e7).all(axis=1)
+        a = v[gate]
         if len(a) == 0:
-            print("no finite vertices", file=sys.stderr)
+            print("no vertices survive magnitude gate", file=sys.stderr)
             return 5
-        q1 = np.percentile(a, 25, axis=0)
-        q3 = np.percentile(a, 75, axis=0)
-        iqr = q3 - q1
-        lo, hi = q1 - 5 * iqr, q3 + 5 * iqr
-        vgood = finite & (v >= lo).all(axis=1) & (v <= hi).all(axis=1)
-        tri = v[f]
+        # 2) 0.5~99.5 百分位包围盒 + 半个模型尺寸的余量，收掉亚米级越界点
+        #    （Blazer 里有 x=21851mm、y=15440mm 的零星顶点，会把包围盒撑到 21m）。
+        #    余量取半个模型尺寸：车顶在 z 上是合法几何（Blazer p99.5≈1400，车顶 1434），
+        #    必须留在盒内；越界脏点超出盒子数倍，稳稳被剔除。
+        p_lo = np.percentile(a, 0.5, axis=0)
+        p_hi = np.percentile(a, 99.5, axis=0)
+        margin = np.maximum((p_hi - p_lo) * 0.5, 50.0)
+        vgood = gate & (v >= p_lo - margin).all(axis=1) & (v <= p_hi + margin).all(axis=1)
+        if not vgood.any():
+            print("all vertices outside percentile box", file=sys.stderr)
+            return 5
+        # 3) AlToObj 会在世界原点挂一个「星芒」：单个顶点 (0,0,0) 被上万个三角面共用
+        #    （Urus 实测 16,424 个 = 2.8%，且横跨 72 个曲面），渲染出来就是从车身射出
+        #    的放射长刺。真实 CAD 曲面不可能让上万个面共用一个精确落在原点的顶点，这是
+        #    转换器的退化输出，按「含原点顶点」整片剔除。Blazer 实测 0 个，不受影响。
+        at_origin = np.linalg.norm(safe, axis=1) < 1e-3
+        if at_origin.any():
+            vgood &= ~at_origin
+        if not vgood.any():
+            print("all vertices filtered out", file=sys.stderr)
+            return 5
+        # 用补齐过 NaN/inf 的坐标算面积与输出，避免 numpy 的 invalid value 警告和被拒
+        # 三角形带着 NaN 写进 STL（下游 trimesh / 包围盒会被整体污染）。
+        tri = safe[f]
         area2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
         keep = vgood[f].all(axis=1) & (area2 > 1e-12)
+        # 4) 还有一类垃圾面：三个顶点共同落在某个坐标平面上（该轴分量全为精确 0），
+        #    而且是超长三角形 —— 转换器给退化曲面补的「盖板」，渲染出来是横穿车身的
+        #    长刺（Urus 降噪后仍剩 770 个，占面积 2.2%）。真实 CAD 几何不会精确落在
+        #    x=0/y=0/z=0 上（Blazer 实测 0 个），所以这条判据对正常模型零影响。
+        e = np.stack([np.linalg.norm(tri[:, 1] - tri[:, 0], axis=1),
+                      np.linalg.norm(tri[:, 2] - tri[:, 1], axis=1),
+                      np.linalg.norm(tri[:, 0] - tri[:, 2], axis=1)], axis=1)
+        emax = e.max(axis=1)
+        med = float(np.median(emax)) if len(emax) else 0.0
+        on_plane = np.zeros(len(f), bool)
+        for ax in range(3):
+            on_plane |= (tri[:, :, ax] == 0).all(axis=1)
+        if med > 0:
+            keep &= ~(on_plane & (emax > med * 20))
         f = f[keep]
         g = g[keep]
         if len(f) == 0:
             print("all faces degenerate after clean", file=sys.stderr)
             return 6
 
-        write_binary_stl(out_stl, v, f)
+        write_binary_stl(out_stl, safe, f)
         # 曲面分组与 STL 面序严格一致：cad_mesh_prep 直接按序号对齐
         write_face_groups(out_stl, g)
         n = stl_triangle_count(out_stl)
