@@ -186,30 +186,6 @@
       <div v-if="measureMode" class="cv-analysis-panel cv-measure-panel" :style="panelStyle('meas')">
         <div class="an-head" @mousedown="startPanelDrag($event,'meas')"><b>测量间距</b><i class="el-icon-close" @click="toggleMeasure"></i></div>
         <div class="an-body mp-body">
-          <!-- CATIA 测量工具栏：长度 / 角度 / 曲率梳 / 曲线偏差 / 清空 -->
-          <div class="mp-ribbon">
-            <div class="mp-rgroup">
-              <button class="mp-rbtn" :class="{on:measureTool==='distance'}" @click="setMeasureTool('length')">
-                <i class="el-icon-s-operation"></i><b>长度</b><em>Ctrl+M</em></button>
-              <div class="mp-rdrop">
-                <button class="mp-rbtn" :class="{on:measureTool==='angle'}" @click="setMeasureTool('angle')">
-                  <i class="el-icon-edit-outline"></i><b>角度:{{ angleSub }}</b></button>
-                <div class="mp-drop">
-                  <button v-for="a in angleModes" :key="a.v" :class="{on:angleSub===a.label}"
-                          @click="setAngleMode(a.v)">{{ a.label }}</button>
-                </div>
-              </div>
-            </div>
-            <div class="mp-rgroup">
-              <button class="mp-rbtn" :class="{on:measureTool==='curvature'}" @click="setMeasureTool('curvature')">
-                <i class="el-icon-trend-charts"></i><b>曲率梳</b><em>Ctrl+K</em></button>
-              <button class="mp-rbtn" :class="{on:measureTool==='deviation'}" @click="setMeasureTool('deviation')">
-                <i class="el-icon-sort"></i><b>曲线偏差</b></button>
-            </div>
-            <div class="mp-rgroup">
-              <button class="mp-rbtn" @click="clearMeasures"><i class="el-icon-delete"></i><b>清空测量</b></button>
-            </div>
-          </div>
           <div class="mp-field"><label>选择模式 1</label>
             <select v-model="selMode1"><option v-for="m in selModes" :key="m.v" :value="m.v">{{ m.label }}</option></select>
           </div>
@@ -448,8 +424,6 @@ export default {
       {v:'area',label:'区域面积'},
       {v:'path',label:'路径长度'},
       {v:'points',label:'多点'}],
-    angleSub:'边-边', angleModes:[
-      {v:'edge',label:'边-边'}, {v:'face',label:'面-面'}, {v:'three',label:'三点'}],
     measKeep:true, measOnlyShow:false,
     snapMode:'auto', snapModes:[
       {v:'auto',label:'自动（端点 / 边）'},
@@ -574,8 +548,6 @@ export default {
     }
   },
   mounted(){ this.initScene(); this._key = e=>{
-      if(!e.altKey && e.ctrlKey && (e.key==='m'||e.key==='M')){ e.preventDefault(); this.setMeasureTool('length'); return }
-      if(!e.altKey && e.ctrlKey && (e.key==='k'||e.key==='K')){ e.preventDefault(); this.setMeasureTool('curvature'); return }
       if(e.altKey && (e.key==='m'||e.key==='M')){ e.preventDefault(); this.toggleMeasure(); return }
       if(e.altKey && (e.key==='a'||e.key==='A')){ e.preventDefault(); this.toggleAnalysis(); return }
       if(e.altKey && (e.key==='r'||e.key==='R')){ e.preventDefault(); this.loadRealSnap(false); return }
@@ -867,25 +839,6 @@ export default {
       if(this.measureMode) this.analysisMode=false;
       if(!this.measureMode) this.clearMeasureDraft();
       else this.measureHint=this.defaultMeasureHint;
-    },
-    /* CATIA 测量工具条：长度 / 角度 / 曲率梳 / 曲线偏差，切换即重置草稿 */
-    setMeasureTool(which){
-      if(!this.measureMode){ this.measureMode=true; this.analysisMode=false }
-      this.resetMeasureDraft();
-      if(which==='length'){
-        this.calcMode='dist'; this.measureTool='distance';
-        this.selMode1='any'; this.selMode2='any';
-        this.measureHint='依次点两个位置测长度（可捕捉端点 / 棱边 / 面）';
-      }else if(which==='angle'){
-        this.calcMode='angle'; this.measureTool='angle';
-        this.setAngleMode(this.angleSub==='面-面'?'face':(this.angleSub==='三点'?'three':'edge'));
-      }else if(which==='curvature'){
-        this.measureTool='curvature'; this.selMode1='edge'; this.selMode2='edge';
-        this.measureHint='在一条曲线上依次点 3 个点，点「确定」出曲率梳';
-      }else if(which==='deviation'){
-        this.measureTool='deviation'; this.selMode1='edge'; this.selMode2='edge';
-        this.measureHint='先在曲线 A 上点 3 点，再在曲线 B 上点 3 点，点「确定」求偏差';
-      }
     },
     /* ---- 分析工具 ---- */
     toggleAnalysis(){
@@ -1318,89 +1271,6 @@ export default {
       this.measureTool = ({dist:'distance', angle:'angle', point:'point',
         area:'area', path:'path', points:'points'})[this.calcMode] || 'distance';
     },
-    setAngleMode(v){
-      this.angleSub=({edge:'边-边',face:'面-面',three:'三点'})[v]||'边-边';
-      if(!this.measureMode){ this.measureMode=true; this.analysisMode=false }
-      this.measureTool='angle'; this.calcMode='angle'; this.resetMeasureDraft();
-      this.selMode1 = v==='face'?'surface':(v==='edge'?'edge':'any');
-      this.selMode2 = this.selMode1;
-      this.measureHint=v==='three'
-        ? '依次点 3 个点（第二点为顶点）'
-        : '依次在'+this.angleSub+'上点 3 个点（第二点为顶点）';
-    },
-    /* 曲率梳：三点定圆得到曲率半径，沿折线取样把法向按曲率长度外扩，
-       形成 CATIA 那种梳齿状线条。精确 NURBS 曲率需要原始参数曲面，这里是网格近似。 */
-    commitCurvature(){
-      const q=this.draftPts;
-      if(q.length<3){ this.$message.warning('请先在曲线上点 3 个点'); return }
-      const [a,b,c]=q;
-      const d=2*(a.x*(b.y-c.y)+b.x*(c.y-a.y)+c.x*(a.y-b.y));
-      let R=Infinity, O=null;
-      if(Math.abs(d)>1e-9){
-        const aa=a.lengthSq(), bb=b.lengthSq(), cc=c.lengthSq();
-        O=new THREE.Vector3(
-          (aa*(b.y-c.y)+bb*(c.y-a.y)+cc*(a.y-b.y))/d,
-          (aa*(c.x-b.x)+bb*(a.x-c.x)+cc*(b.x-a.x))/d,
-          a.z);
-        R=a.distanceTo(O);
-      }
-      const diag=this._home&&this._home.r?this._home.r:100;
-      const scale=diag*0.08;                       // 梳齿长度显示比例
-      const world=[], local=[];
-      const N=10;
-      for(let i=0;i<=N;i++){
-        const t=i/N;
-        const p=(t<0.5?a.clone().lerp(b,t*2):b.clone().lerp(c,(t-0.5)*2));
-        let n=new THREE.Vector3(0,1,0);
-        if(O) n=(p.z===O.z? new THREE.Vector3(p.x-O.x,p.y-O.y,0) : new THREE.Vector3(0,0,1)).normalize();
-        const h=Number.isFinite(R)?Math.min(R>1e-6?scale/R:scale, diag*0.05):0;
-        const tip=this._mesh.localToWorld(p.clone().addScaledVector(n,h));
-        world.push(this._mesh.localToWorld(p.clone()), tip);
-        local.push(p.clone(), p.clone().addScaledVector(n,h));
-      }
-      this.ownDraft();
-      const txt=Number.isFinite(R)?('R '+R.toFixed(2)+' mm'):'直线（R=∞）';
-      this.addMeasure({ kind:'曲率梳', dist:null, angle:null, text:txt,
-        detail:Number.isFinite(R)?('曲率 '+(1/R).toFixed(6)+' /mm · 网格近似'):'曲率为 0',
-        pts:world, ptsLocal:local });
-      this.measureHint='';
-    },
-    /* 曲线偏差：两段各取 3 点，前 3 为曲线 A、后 3 为 B；
-       把 A 上采样点到 B 折线的最近距离作为偏差，画连线标出最大处。 */
-    commitDeviation(){
-      const q=this.draftPts;
-      if(q.length<6){ this.$message.warning('请在两条曲线上各点 3 个点'); return }
-      const A=q.slice(0,3), B=q.slice(3,6);
-      const segDist=(p,u,v)=>{
-        const d=v.clone().sub(u), L=d.lengthSq();
-        if(L<1e-12) return p.distanceTo(u);
-        const t=Math.max(0,Math.min(1,p.clone().sub(u).dot(d)/L));
-        return p.distanceTo(u.clone().addScaledVector(d,t));
-      };
-      const world=[], local=[], devs=[];
-      for(let i=0;i<=12;i++){
-        const t=i/12;
-        const p=(t<0.5?A[0].clone().lerp(A[1],t*2):A[1].clone().lerp(A[2],(t-0.5)*2));
-        let best=Infinity, bp=null;
-        for(let j=0;j<2;j++){
-          const d=segDist(p,B[j],B[j+1]);
-          if(d<best){
-            best=d;
-            const dvec=B[j+1].clone().sub(B[j]);
-            const u=Math.max(0,Math.min(1,p.clone().sub(B[j]).dot(dvec)/Math.max(dvec.lengthSq(),1e-12)));
-            bp=B[j].clone().addScaledVector(dvec,u);
-          }
-        }
-        devs.push(best);
-        world.push(this._mesh.localToWorld(p.clone()), this._mesh.localToWorld(bp.clone()));
-        local.push(p.clone(), bp.clone());
-      }
-      const max=Math.max.apply(null,devs);
-      this.ownDraft();
-      this.addMeasure({ kind:'曲线偏差', dist:max, angle:null, text:'最大 '+max.toFixed(3)+' mm',
-        detail:'两条曲线采样的最大法向偏差（网格近似）', pts:world, ptsLocal:local });
-      this.measureHint='';
-    },
     measureConfirm(){
       const n=this.draftPts.length;
       if(!n){ this.$message.info('先在模型上选择几何'); return }
@@ -1410,8 +1280,6 @@ export default {
         this.commitPoint({ world:this.draftWorld[0], local:this.draftPts[0] }, this.measureTool==='modelpoint');
         return;
       }
-      if(this.measureTool==='curvature'){ this.commitCurvature(); return }
-      if(this.measureTool==='deviation'){ this.commitDeviation(); return }
       this.finishDraft();
     },
     measureCancel(){
@@ -1423,8 +1291,6 @@ export default {
       const n=this.draftPts.length;
       if(n<2){ this.$message.warning('请至少选择 2 个点'); return }
       const tool=this.measureTool;
-      if(tool==='curvature'){ this.commitCurvature(); return }
-      if(tool==='deviation'){ this.commitDeviation(); return }
       if(tool==='area'){
         // 空间多边形面积：按顶点顺序用叉积求和（投影到最佳拟合平面）
         const pts=this.draftPts, c=new THREE.Vector3();
@@ -2968,25 +2834,9 @@ export default {
       text-shadow:0 0 3px #fff,0 0 7px rgba(255,255,255,.85),0 1px 2px rgba(255,255,255,.9)}
 .cv-measure-label.preview{color:#0f9d55;opacity:.92}
 .cv-measure-label em{font-style:normal;font-size:9px;opacity:.85}
-.cv-analysis-panel.cv-measure-panel{width:386px;box-shadow:0 10px 30px rgba(0,0,0,.42)}
+.cv-measure-panel{width:274px;box-shadow:0 10px 30px rgba(0,0,0,.42)}
 /* ---- 测量间距：与斑马纹/断面面板同款深色皮肤 ---- */
 .mp-body{padding-bottom:2px}
-/* CATIA 式测量工具条 */
-.mp-ribbon{display:flex;gap:8px;padding:8px 10px 10px;border-bottom:1px solid #3a3d41;background:#24272b}
-.mp-rgroup{display:flex;gap:4px;padding-right:8px;border-right:1px solid #3a3d41}
-.mp-rgroup:last-child{border-right:none;padding-right:0}
-.mp-rbtn{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:52px;padding:6px 5px 5px;background:#2e3135;border:1px solid #44484e;border-radius:3px;color:#c8ccd2;cursor:pointer}
-.mp-rbtn:hover{background:#393d42;border-color:#5a5e64}
-.mp-rbtn.on{background:#2e9d6e;border-color:#35b57f;color:#fff}
-.mp-rbtn i{font-size:14px;line-height:1}
-.mp-rbtn b{font-size:10px;font-weight:500;white-space:nowrap}
-.mp-rbtn em{font-size:8px;color:#8b9199;font-style:normal}
-.mp-rbtn.on em{color:#d5f5e6}
-.mp-rdrop{position:relative}
-.mp-drop{display:none;position:absolute;right:0;top:100%;z-index:8;min-width:78px;background:#26292d;border:1px solid #55595f;border-radius:3px;padding:3px;box-shadow:0 6px 16px rgba(0,0,0,.45)}
-.mp-rdrop:hover .mp-drop{display:block}
-.mp-drop button{display:block;width:100%;padding:5px 8px;background:transparent;border:none;border-radius:2px;color:#c8ccd2;font-size:11px;text-align:left;cursor:pointer}
-.mp-drop button:hover,.mp-drop button.on{background:#2e9d6e;color:#fff}
 .mp-field{display:flex;align-items:center;gap:8px;padding:8px 12px 0}
 .mp-field label{width:64px;flex:none;font-size:11px;color:#9aa0a8}
 .mp-field select{flex:1;min-width:0;background:#26292d;border:1px solid #45494f;color:#dfe2e7;border-radius:3px;padding:4px 20px 4px 7px;font-size:11px;outline:none;cursor:pointer;appearance:none;
