@@ -172,7 +172,7 @@ def build_quad_edges(faces, ni, f1, f2, v1, v2, cos, grp, nvert, cos_thr=QUAD_CO
     return np.column_stack([e0, e1]).reshape(-1).astype(np.uint32)
 
 
-def build_coarse_grid(pos, faces, patch, cells=16, min_faces=24, max_patches=240):
+def build_coarse_grid(pos, faces, patch, cells=22, min_faces=16, max_patches=420):
     """给每个较大的 CAD 曲面拟合一张稀疏四边形网（NURBS 等参线近似）。
 
     0.01mm 弦高下真实三角只有零点几毫米，把每片四边形都画出来是一团绿雾，按面序

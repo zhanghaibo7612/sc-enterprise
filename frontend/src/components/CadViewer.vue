@@ -30,6 +30,7 @@
     <!-- 工具行 -->
     <div class="cv-tools">
       <button class="cv-tool active-green" @click="cycleShade"><i class="el-icon-eleme"></i><div>{{ shadeLabel }}<em class="caret">▾</em></div><span class="hint">显示模式</span></button>
+      <button class="cv-tool" :class="{on:lightDraft}" @click="toggleLightDraft"><i class="el-icon-sunrise"></i><div>浅色工程图</div><span class="hint">等参线</span></button>
       <button class="cv-tool" @click="fit"><i class="el-icon-full-screen"></i><div>适应窗口</div><span class="hint">F</span></button>
       <button class="cv-tool" :class="{on:partsMode}" @click="toggleParts"><i class="el-icon-s-grid"></i><div>零件 / 图层</div><span class="hint">{{ parts.length ? partsVisibleCount+' / '+parts.length+' 件' : '分件着色' }}</span></button>
       <button class="cv-tool" @click="resetView"><i class="el-icon-refresh"></i><div>重置视图</div><span class="hint">Home</span></button>
@@ -41,7 +42,7 @@
       <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
     </div>
     <!-- 3D 视口 -->
-    <div class="cv-viewport" ref="vp">
+    <div class="cv-viewport" :class="{light:lightDraft}" ref="vp">
       <div class="cv-hints">
         <div><b>旋转:</b> 鼠标左键</div>
         <div><b>平移:</b> Shift+鼠标左键</div>
@@ -105,7 +106,7 @@
           <p class="sec-tip">条纹在接缝处断开=曲面不连续，转折=曲率突变。三向同时给横向、纵向与斜向三组条纹；粗细调亮带占比。</p>
         </div>
       </div>
-      <div v-if="quadOn" class="cv-quad-tip">
+      <div v-if="quadOn && !lightDraft" class="cv-quad-tip">
         <span>方形网格 · NURBS 等参线近似</span>
         <em>按曲面片拟合，非原始控制网</em>
       </div>
@@ -1519,6 +1520,52 @@ export default {
         .forEach(w=>{ if(w) w.visible = !hideWire });
       this.applyLook(); },
     toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
+    /* 浅色工程图（对齐 product.sharecreators.cn 的展示效果）：
+       浅灰白背景 + 米色半透明车身 + 深色等参线网。等参线是沿 CAD 曲面 U/V
+       方向的网格线（NURBS 骨架），后端已按曲面 PCA 栅格化存进 CVM1 的 coarseSegs，
+       这里直接画成深色细线；分件线同步调深，栅格地板藏掉，整体像工程示意图。 */
+    toggleLightDraft(){
+      this.lightDraft=!this.lightDraft;
+      if(this.lightDraft){
+        // 记住进入前的面板状态，退出时精确还原（不误关用户自己开的等参线）
+        this._gridVisibleBefore=this.gridOn;
+        this._quadOnBefore=this.quadOn;
+        this.gridOn=false; this._grid.visible=false;
+        if(!this.quadOn) this.toggleQuad();
+      }else{
+        this.gridOn=this._gridVisibleBefore!==false;
+        this._grid.visible=this.gridOn;
+        if(this.quadOn!==this._quadOnBefore) this.toggleQuad();
+      }
+      this.applyLook();
+      this.applyDraftWires();
+    },
+    /* 浅色模式下把分件线/等参线改成深灰棕（浅底上的深色细线），退出还原 */
+    applyDraftWires(){
+      const dark=this.lightDraft;
+      const wireColor=dark?0x5b5348:0x22262b;
+      const wireOpacity=dark?.85:.95;
+      const isoColor=dark?0x6b6256:0x5fe0a4;
+      const isoOpacity=dark?.55:.75;
+      const setWire=w=>{
+        if(!w||!w.material) return;
+        w.material.color.setHex(wireColor);
+        w.material.opacity=wireOpacity;
+      };
+      (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[])).forEach(setWire);
+      (this._meshes||[]).forEach(o=>{
+        const w=o.isMesh&&o.userData&&o.userData.wire;
+        if(w) setWire(w);
+      });
+      this.parts.forEach(p=>{
+        const e=this._partMap&&this._partMap[p.id];
+        if(e&&e.mesh&&e.mesh.userData.wire) setWire(e.mesh.userData.wire);
+      });
+      if(this._quadOverlay&&this._quadOverlay.material){
+        this._quadOverlay.material.color.setHex(isoColor);
+        this._quadOverlay.material.opacity=isoOpacity;
+      }
+    },
 
     /* ==================== 浮动面板拖动 ====================
        CATIA 的「测量间距」对话框可以随手拖到不挡模型的位置，这里同款处理：
@@ -2374,6 +2421,12 @@ export default {
     /* 零件的最终颜色：手工指定 > 自动分件色 / 统一颜色 */
     effColorHex(p){
       const preset=this.matPresets[this.matPreset]||this.matPresets.white;
+      // 浅色工程图：整车统一米色（参考站点的浅褐车身），忽略统一材质预设，
+      // 但保留手工指定的零件色，方便分件核查
+      if(this.lightDraft){
+        if(p&&p.color!=null) return p.color;
+        return 0xd9cbb2;
+      }
       if(p){ if(p.color!=null) return p.color }
       else if(this.fragColor!=null) return this.fragColor;
       if(this.partColorMode==='auto' && p) return p.auto;
@@ -2462,20 +2515,26 @@ export default {
     applyLook(){
       const preset=this.matPresets[this.matPreset]||this.matPresets.white;
       const xray=this.shadeMode===3;
+      // 浅色工程图：米色 + 轻度半透明（能隐约看到内侧结构，像参考站点的浅褐车身）
+      const draft=this.lightDraft;
       const paint=(mat,hex)=>{
         if(!mat) return;
         mat.color.setHex(hex);
-        mat.metalness=preset.metalness; mat.roughness=preset.roughness;
-        mat.envMap=preset.metalness>.3?(this._envTex||null):null;
+        mat.metalness=draft?.02:preset.metalness;
+        mat.roughness=draft?.78:preset.roughness;
+        mat.envMap=(!draft&&preset.metalness>.3)?(this._envTex||null):null;
         mat.envMapIntensity=preset.envInt||1;
-        mat.transparent=xray; mat.opacity=xray?.34:1; mat.depthWrite=!xray;
+        const alpha=draft?.82:1;
+        mat.transparent=xray||draft;
+        mat.opacity=xray?.34:(draft?alpha:1);
+        mat.depthWrite=!xray;
         mat.side=THREE.DoubleSide; mat.needsUpdate=true;
       };
       if(this.parts.length || this._frag){
         this.parts.forEach(p=>{ const e=this._partMap&&this._partMap[p.id]; if(e) paint(e.mesh.material, this.effColorHex(p)) });
         if(this._frag) paint(this._frag.mesh.material, this.effColorHex(null));
       } else {
-        (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, preset.color) });
+        (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, draft?this.effColorHex(null):preset.color) });
       }
     },
     /* 拉取「用户改过的零件名」，失败不阻断看图（只是名字回到「零件 N」） */
@@ -2783,6 +2842,11 @@ export default {
 .caret{font-size:9px;margin-left:3px}
 .cv-viewport{flex:1;position:relative;overflow:hidden;cursor:grab;
   background:radial-gradient(ellipse 78% 82% at 50% 44%,#76757f 0%,#67666f 42%,#54535c 74%,#43434b 100%)}
+.cv-viewport.light{background:radial-gradient(ellipse 82% 88% at 50% 42%,#f4f5f8 0%,#e8ebf0 48%,#d9dde5 100%)}
+.cv-viewport.light .cv-hints,.cv-viewport.light .cv-format{background:rgba(255,255,255,.82);border-color:#c3c8d1;color:#5a616c}
+.cv-viewport.light .cv-hints b{color:#3d444e}
+.cv-viewport.light .cv-format{color:#2e8a5c}
+.cv-viewport.light .cv-measure-layer{filter:none}
 .cv-viewport:active{cursor:grabbing}
 .cv-hints{position:absolute;left:14px;top:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:8px 12px;font-size:11px;color:#c5c9cf;line-height:1.9;pointer-events:none}
 .cv-hints b{color:#9aa0a8;font-weight:400}
