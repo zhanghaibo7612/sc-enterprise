@@ -2120,10 +2120,34 @@ export default {
         })
         .finally(()=>{ this.snapLoading=false });
     },
-    /* WIRE 真实快照：把已加载的 Alias 真实网格从 WebGL canvas 导出为 PNG。
-       若 Alias 网格尚未就绪，先等待/触发转换，完成后自动出图。 */
+    /* WIRE 真实快照：首选 VRED 直接读 WIRE 的原生 NURBS 曲面渲染——车身连续无缝，
+       不像 AlToObj->STL 那样因三角化产生开放壳/散架；失败再退回 WebGL 网格导出。 */
     loadAliasSnap(refresh, silent){
       if(this.snapLoading) return;
+      this.snapLoading=true;
+      const tok=localStorage.getItem('orange_token')||'';
+      const url=`/api/asset-server/asset/${this.asset.id}/snapshot?engine=vred${refresh?'&refresh=1':''}`;
+      fetch(url,{headers:{Authorization:'Bearer '+tok},cache:'no-store'})
+        .then(async r=>{
+          if(!r.ok){ const j=await r.json().catch(()=>({})); throw new Error(j.error||('HTTP '+r.status)) }
+          const blob=await r.blob();
+          if(this.realSnap && this.realSnap.indexOf('blob:')===0) URL.revokeObjectURL(this.realSnap);
+          this.realSnap=URL.createObjectURL(blob);
+          this.snapEngine='vred';
+          if(!silent) this.$message.success('已生成 Alias 原生渲染快照（VRED）');
+          this.snapLoading=false;
+        })
+        .catch(e=>{
+          console.warn('[VRED] 原生快照失败，回退 WebGL：',e);
+          this.snapLoading=false;
+          if(silent) return;
+          this.$message({type:'warning',message:'VRED 原生渲染失败，改用网格快照：'+e.message});
+          this._grabWebglSnap(false);
+        });
+    },
+    /* 回退：把已加载的 three.js 网格画面导出成 PNG（三角网格渲染，可能有开放边） */
+    _grabWebglSnap(silent){
+      if(this.snapLoading && silent) return;
       this.snapLoading=true;
       const grab=()=>{
         // 深灰不透明背景渲染一帧，避免透明 PNG 在浅灰浮层上看不清白色模型

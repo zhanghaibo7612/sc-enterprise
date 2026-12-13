@@ -170,12 +170,17 @@ SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", 
 _SNAP_LOCKS = {}
 
 @app.get("/api/asset-server/asset/{aid}/snapshot")
-def asset_snapshot(aid:int, refresh:int=0, u=Depends(auth)):
-    """用本机 eDrawings 渲染真实几何快照（PNG，带磁盘缓存）。"""
+def asset_snapshot(aid:int, refresh:int=0, engine:str="", u=Depends(auth)):
+    """渲染真实几何快照（PNG，带磁盘缓存）。
+
+    engine=vred：用本机 VRED 直接读 Alias WIRE 的原生 NURBS 曲面渲染——
+      车身连续无缝，从根本上避免 AlToObj 三角化造成的开放壳/散架。
+      默认（engine 空）：走 eDrawings（CATPart 等）。
+    """
     c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
     if not row: raise HTTPException(404,"素材不存在")
     try: src=storage.get_path(row["object_key"])
-    except RuntimeError: raise HTTPException(400,"仅本地存储支持 eDrawings 渲染")
+    except RuntimeError: raise HTTPException(400,"仅本地存储支持真实几何渲染")
     if not os.path.exists(src): raise HTTPException(404,"源文件不存在")
 
     # 临时补扩展名（对象键可能已带扩展名）
@@ -189,24 +194,29 @@ def asset_snapshot(aid:int, refresh:int=0, u=Depends(auth)):
         src=link
 
     os.makedirs(SNAP_DIR, exist_ok=True)
-    out=os.path.abspath(os.path.join(SNAP_DIR, row["object_key"].replace("/","_").replace("\\","_")+".png"))
+    base=os.path.abspath(os.path.join(SNAP_DIR, row["object_key"].replace("/","_").replace("\\","_")))
+    use_vred = engine.lower()=="vred"
+    out = base + ".vred.png" if use_vred else base + ".png"
     if os.path.exists(out) and not refresh:
         return FileResponse(out, media_type="image/png", headers={"X-Cache":"hit"})
 
     import time as _t, threading as _th
-    import edrawings_bridge as EDW
     key=out
     _SNAP_LOCKS.setdefault(key, _th.Lock())
     with _SNAP_LOCKS[key]:
         if os.path.exists(out) and not refresh:
             return FileResponse(out, media_type="image/png", headers={"X-Cache":"hit"})
         try:
-            EDW.capture(src, out, timeout=240)
-        except EDW.EdwError as e:
-            return JSONResponse({"error":str(e),"hint":"请确认本机 eDrawings 可正常启动，且已加入杀毒软件信任区"},status_code=503)
+            if use_vred:
+                import vred_bridge as VR
+                VR.render_wire(src, out, timeout=300)
+            else:
+                import edrawings_bridge as EDW
+                EDW.capture(src, out, timeout=240)
         except Exception as e:
-            return JSONResponse({"error":"渲染失败：%s"%e},status_code=500)
-    _log(u,"生成了真实渲染快照",row["name"])
+            hint = "请确认本机 VRED Pro 可正常启动且已授权" if use_vred else "请确认本机 eDrawings 可正常启动，且已加入杀毒软件信任区"
+            return JSONResponse({"error":str(e),"hint":hint},status_code=503)
+    _log(u,"生成了真实渲染快照" + ("（VRED 原生）" if use_vred else ""),row["name"])
     return FileResponse(out, media_type="image/png", headers={"X-Cache":"miss"})
 
 # ---------- CAD 真实网格（CATPart/WIRE 等 -> STL，供前端 three.js 实时渲染） ----------
