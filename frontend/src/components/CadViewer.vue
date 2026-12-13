@@ -85,7 +85,7 @@
         <span @click="toggleSectionPanel"><i class="el-icon-scissors"></i> 断面保持中 · 调整</span>
         <i class="el-icon-close" @click="disableSection"></i>
       </div>
-      <!-- 斑马纹控制台（横向 / 纵向 / 双向） -->
+      <!-- 斑马纹控制台（横向 / 纵向 / 三向） -->
       <div v-if="zebraOn" class="cv-analysis-panel cv-zebra-panel" :style="panelStyle('zebra')">
         <div class="an-head" @mousedown="startPanelDrag($event,'zebra')"><b>斑马纹</b><i class="el-icon-close" @click="toggleZebra"></i></div>
         <div class="an-body">
@@ -93,13 +93,16 @@
             <div class="sec-chips">
               <button :class="{on:zebraDir==='u'}" @click="setZebraDir('u')">横向 U</button>
               <button :class="{on:zebraDir==='v'}" @click="setZebraDir('v')">纵向 V</button>
-              <button :class="{on:zebraDir==='both'}" @click="setZebraDir('both')">双向</button>
+              <button :class="{on:zebraDir==='tri'}" @click="setZebraDir('tri')">三向</button>
             </div>
           </div>
           <div class="sec-row"><span>密度</span><b class="sec-val">{{ zebraFreq }}</b></div>
           <input class="sec-range" type="range" min="6" max="48" step="1"
                  v-model.number="zebraFreq" @input="updateZebra"/>
-          <p class="sec-tip">条纹在接缝处断开=曲面不连续，转折=曲率突变。双向同时给横向与纵向两组条纹。</p>
+          <div class="sec-row"><span>粗细</span><b class="sec-val">{{ zebraWidth }}%</b></div>
+          <input class="sec-range" type="range" min="5" max="95" step="1"
+                 v-model.number="zebraWidth" @input="updateZebra"/>
+          <p class="sec-tip">条纹在接缝处断开=曲面不连续，转折=曲率突变。三向同时给横向、纵向与斜向三组条纹；粗细调亮带占比。</p>
         </div>
       </div>
       <div v-if="quadOn" class="cv-quad-tip">
@@ -353,8 +356,8 @@ export default {
     sectionMin:-1000, sectionMax:1000, sectionFlip:false,
     sectionShowLine:true, sectionShowFace:true, sectionShowFrame:false,
     sectionClipOn:true, sectionPersist:true, sectionOutlineTris:0,
-    /* 斑马纹：按法线生成明暗条带，检查曲面连续性；支持横向/纵向/双向 */
-    zebraOn:false, zebraDir:'u', zebraFreq:12,
+    /* 斑马纹：按法线生成明暗条带，检查曲面连续性；支持横向/纵向/三向 + 粗细 */
+    zebraOn:false, zebraDir:'u', zebraFreq:12, zebraWidth:50,
     meshTol:0,
     /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
     partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
@@ -2395,7 +2398,7 @@ export default {
         shader.fragmentShader=shader.fragmentShader
           .replace('#include <common>',
             '#include <common>\nvarying vec3 vWNormal;\nvarying vec3 vViewDir;\n'+
-            'uniform float uZebra;\nuniform float uZebraDir;\nuniform float uZebraFreq;')
+            'uniform float uZebra;\nuniform float uZebraDir;\nuniform float uZebraFreq;\nuniform float uZebraWidth;')
           .replace('#include <dithering_fragment>',
             `#include <dithering_fragment>
              if(uZebra>0.5){
@@ -2404,30 +2407,38 @@ export default {
                vec3 R=normalize(reflect(-V,N));
                // 反射向量转到观察空间：x 对应屏幕横向、y 对应屏幕纵向
                vec3 Rv=(viewMatrix*vec4(R,0.0)).xyz;
-               float a=Rv.y*uZebraFreq;      // 横向条纹（沿纵向变化）
-               float b=Rv.x*uZebraFreq;      // 纵向条纹（沿横向变化）
+               float a=Rv.y*uZebraFreq;                  // 横向条纹（沿纵向变化）
+               float b=Rv.x*uZebraFreq;                  // 纵向条纹（沿横向变化）
+               float c=(Rv.x+Rv.y)*0.7071*uZebraFreq;    // 斜向条纹（45°，三向用）
+               // 粗细：把 smoothstep 的阈值整体平移，正 → 亮带变窄，负 → 亮带变宽
+               float bias=(0.5-uZebraWidth)*1.6;
                float wa=fwidth(a)*1.5+0.02;
                float wb=fwidth(b)*1.5+0.02;
-               float ba=smoothstep(-wa,wa,sin(a));
-               float bb=smoothstep(-wb,wb,sin(b));
-               float z = uZebraDir<0.5 ? ba : (uZebraDir<1.5 ? bb : max(ba,bb));
+               float wc=fwidth(c)*1.5+0.02;
+               // bias 作用在 sin 上（等价于平移 smoothstep 阈值），保证 wa 始终为正
+               float ba=smoothstep(-wa,wa,sin(a)-bias);
+               float bb=smoothstep(-wb,wb,sin(b)-bias);
+               float bc=smoothstep(-wc,wc,sin(c)-bias);
+               float z = uZebraDir<0.5 ? ba : (uZebraDir<1.5 ? bb : max(max(ba,bb),bc));
                vec3 zc=mix(vec3(0.13,0.15,0.19),vec3(0.95,0.96,0.98),z);
                gl_FragColor.rgb=zc;
              }`);
         shader.uniforms.uZebra={value:mat.userData.zebra?1:0};
         shader.uniforms.uZebraDir={value:dirVal()};
         shader.uniforms.uZebraFreq={value:this.zebraFreq};
+        shader.uniforms.uZebraWidth={value:this.zebraWidth/100};
         mat.userData.zebraShader=shader;
       };
       mat.customProgramCacheKey=()=> 'zebra-'+(mat.userData.zebra?'1':'0');
     },
-    /* 方向/密度只改 uniform，不触发重编译 */
+    /* 方向/密度/粗细只改 uniform，不触发重编译 */
     updateZebra(){
       const paint=m=>{
         const s=m&&m.userData&&m.userData.zebraShader;
         if(!s) return;
         s.uniforms.uZebraDir.value=this.zebraDir==='u'?0:(this.zebraDir==='v'?1:2);
         s.uniforms.uZebraFreq.value=this.zebraFreq;
+        if(s.uniforms.uZebraWidth) s.uniforms.uZebraWidth.value=this.zebraWidth/100;
       };
       this.parts.forEach(p=>{const e=this._partMap&&this._partMap[p.id];if(e)paint(e.mesh.material)});
       if(this._frag)paint(this._frag.mesh.material);
