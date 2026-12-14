@@ -40,9 +40,26 @@
       <button class="cv-tool" :class="{on:zebraOn}" @click="toggleZebra"><i class="el-icon-sort"></i><div>斑马纹</div></button>
       <button class="cv-tool" :class="{on:quadOn}" @click="toggleQuad"><i class="el-icon-s-grid"></i><div>曲面网格</div><span class="hint">方形</span></button>
       <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
+      <div class="cv-wb-wrap">
+        <button class="cv-tool" :class="{on:workbenchLayout!=='single'}" @click="workbenchMenu=!workbenchMenu"><i class="el-icon-menu"></i><div>工作窗视图<em class="caret">▾</em></div><span class="hint">{{ workbenchLabel }}</span></button>
+        <div class="cv-wb-menu" v-show="workbenchMenu">
+          <button v-for="l in workbenchLayouts" :key="l.v" :class="{on:workbenchLayout===l.v}" @click="setWorkbenchLayout(l.v)">
+            <i :class="l.icon"></i><span>{{ l.label }}</span>
+          </button>
+        </div>
+      </div>
     </div>
     <!-- 3D 视口 -->
     <div class="cv-viewport" ref="vp">
+      <!-- 工作窗视图：每个子窗的视角标签 + 激活边框 -->
+      <template v-if="workbenchLayout!=='single'">
+        <div v-for="w in workbenchViews" :key="'wb'+w.id"
+             v-show="wbenchMax<0 || wbenchMax===w.id"
+             class="cv-wb-pane" :class="{active:workbenchActive===w.id, max:wbenchMax===w.id}"
+             :style="wbPaneStyle(w.id)" @mousedown="setActiveView(w.id)" @dblclick="toggleMaxView(w.id)">
+          <div class="cv-wb-tag" @mousedown.stop="cycleViewAngle(w.id)">{{ w.angle }} ▾</div>
+        </div>
+      </template>
       <div class="cv-hints">
         <div><b>旋转:</b> 鼠标左键</div>
         <div><b>平移:</b> Shift+鼠标左键</div>
@@ -374,6 +391,15 @@ export default {
   name: 'CadViewer',
   props: { asset: Object, fileUrl: Function },
   data(){ return { shadeMode:1, quadOn:false, quadStride:12, quadStrides:[32,12,4], viewCubeOn:true, gridOn:true, loading:true, isProxy:false,
+    /* 工作窗视图：把视口分成多个独立子窗口，每个有自己的相机/视角。
+       layout='single'|'h2'|'v2'|'quad'|'three'；active=当前活动子窗索引 */
+    workbenchLayout:'single', workbenchActive:0, workbenchMenu:false, wbenchMax:-1, workbenchAngles:[],
+    workbenchLayouts:[
+      {v:'single',label:'单窗口',icon:'el-icon-document'},
+      {v:'h2',label:'水平分割',icon:'el-icon-bottom'},
+      {v:'v2',label:'垂直分割',icon:'el-icon-right'},
+      {v:'quad',label:'四工作窗',icon:'el-icon-grid'},
+      {v:'three',label:'三工作窗',icon:'el-icon-menu'}],
     shadeLabels:['线框','着色+线框','着色','半透明'], formatTag:'', measureMode:false, measures:[], analysisMode:false, analysis:null,
     /* 断面 / 剖切：裁剪平面 X/Y/Z + 位置(mm) + 方向
        showLine=真实截面轮廓线（网格∩平面），showFace=stencil 填充的断面实体，
@@ -470,6 +496,14 @@ export default {
     hoverSp:null, hoverEdgeSp:null, hoverKindLabel:'' } },
   computed:{
     shadeLabel(){ return this.shadeLabels[this.shadeMode] },
+    workbenchLabel(){ const l=this.workbenchLayouts.find(x=>x.v===this.workbenchLayout); return l?l.label:'单窗口' },
+    workbenchViews(){
+      const map={single:['Perspective'],h2:['Perspective','Front'],v2:['Perspective','Right'],
+        quad:['Perspective','Front','Right','Top'],three:['Perspective','Front','Right']};
+      const def=map[this.workbenchLayout]||['Perspective'];
+      const src=(this.workbenchAngles.length===def.length)?this.workbenchAngles:def;
+      return src.map((a,i)=>({id:i,angle:a}));
+    },
     activeSceneLight(){ return this.sceneLights[this.sceneLightType]||this.sceneLights.key },
     /* 当前拾取粒度：显示在「选择」菜单上，避免误以为点一下就是选面 */
     selModeName(){ return {all:'全部', face:'面', edge:'边', point:'点'}[this.selectMode]||'全部' },
@@ -666,11 +700,42 @@ export default {
       this.applySceneLights();
       this._home = { r:95, phi:0.9553, theta:Math.PI/4 };
       this.applyCam(camera);
+      // 工作窗单视口初始状态（切多视口时由 setWorkbenchLayout 重建）
+      this._wbStates=[{cam:camera, sph:this._sph, target:this._target, angle:'Perspective'}];
       this.bindControls(renderer.domElement, vp, camera);
       this._resize = ()=>{ const w=vp.clientWidth,h=vp.clientHeight;
         camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h) };
       window.addEventListener('resize', this._resize);
       const animate = ()=>{ this._raf = requestAnimationFrame(animate);
+        // 多工作窗：scissor 分区渲染，每个子窗用自己的相机；单窗走原路径
+        if(this.workbenchLayout!=='single' && this._wbStates && this._wbStates.length){
+          try{
+            const W=renderer.domElement.width/renderer.getPixelRatio();
+            const H=renderer.domElement.height/renderer.getPixelRatio();
+            renderer.setScissorTest(true);
+            const rects=this.wbRects();
+            for(let i=0;i<this._wbStates.length;i++){
+              const st=this._wbStates[i], r=rects[i]; if(!r||!r[2]||!r[3]) continue;
+              const x=Math.round(r[0]*W), y=Math.round((1-r[1]-r[3])*H);
+              const w=Math.round(r[2]*W), h=Math.round(r[3]*H);
+              st.cam.aspect=w/h; st.cam.updateProjectionMatrix();
+              renderer.setViewport(x,y,w,h); renderer.setScissor(x,y,w,h);
+              // applyCam 用全局 this._sph/_target；为每个子窗临时套用它的状态
+              const ps=this._sph, pt=this._target;
+              this._sph=st.sph; this._target=st.target; this.applyCam(st.cam);
+              this._sph=ps; this._target=pt;
+              if(this._lightRig&&this._lightRig.head) this._lightRig.head.position.copy(st.cam.position);
+              renderer.render(scene,st.cam);
+            }
+            renderer.setScissorTest(false);
+            renderer.setViewport(0,0,W,H);
+            // ViewCube / 栅格可见性跟着活动视口，而不是最后渲染的那个子窗
+            const act=this._wbStates[this.workbenchActive];
+            if(act) this.applyCam(act.cam);
+          }catch(e){ console.error('[CadViewer] workbench render failed:',e) }
+          if(this.measureMode) this.updateAnno(this._camera, vp);
+          return;
+        }
         if(this._lightRig&&this._lightRig.head) this._lightRig.head.position.copy(camera.position);
         try{ renderer.render(scene,camera) }
         catch(e){
@@ -895,31 +960,43 @@ export default {
     bindControls(el, vp, camera){
       let drag=false, pan=false, lx=0, ly=0, moved=false;
       el.addEventListener('contextmenu', e=>e.preventDefault());
-      el.addEventListener('mousedown', e=>{ drag=true; moved=false; pan=e.shiftKey||e.button===1||e.button===2; lx=e.clientX; ly=e.clientY });
+      el.addEventListener('mousedown', e=>{
+        // 鼠标落在哪个工作窗就激活哪个，交互作用于该窗相机
+        if(this.workbenchLayout!=='single'){
+          const vi=this._viewAtPoint(e.clientX,e.clientY);
+          if(vi!==this.workbenchActive) this._activateView(vi);
+        }
+        drag=true; moved=false; pan=e.shiftKey||e.button===1||e.button===2; lx=e.clientX; ly=e.clientY
+      });
       window.addEventListener('mouseup', ()=>{ drag=false });
       window.addEventListener('mousemove', e=>{
         if(!drag) return;
         const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY;
         if(Math.abs(dx)+Math.abs(dy)>2) moved=true;
+        const cam=this._camera||camera;   // 活动工作窗的相机
         if(pan){
           // 抓取式平移：目标点朝鼠标反方向跑，模型看起来就跟着鼠标走。
           // 方向一律取自相机自身 right/up（底视图 camera.up=(0,0,1)、侧视图都不再错），
           // 步长按视口高度换算成「每像素对应多少世界单位」，做到 1:1 跟手。
-          camera.updateMatrixWorld();
-          const right=new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld,0);
-          const up=new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld,1);
-          const k=2*this._sph.radius*Math.tan(THREE.MathUtils.degToRad(camera.fov)/2)/((vp&&vp.clientHeight)||720);
+          cam.updateMatrixWorld();
+          const right=new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld,0);
+          const up=new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld,1);
+          const k=2*this._sph.radius*Math.tan(THREE.MathUtils.degToRad(cam.fov)/2)/((vp&&vp.clientHeight)||720);
           this._target.addScaledVector(right,-dx*k);
           this._target.addScaledVector(up, dy*k);
         } else {
           // phi 允许越过水平线：上限 1.55 会把视角锁死在赤道以上，底视图转不出来
           this._sph.theta -= dx*0.006; this._sph.phi = Math.max(0.02, Math.min(Math.PI-0.02, this._sph.phi - dy*0.006));
         }
-        this.applyCam(camera);
+        this.applyCam(cam);
       });
       el.addEventListener('wheel', e=>{ e.preventDefault();
+        if(this.workbenchLayout!=='single'){
+          const vi=this._viewAtPoint(e.clientX,e.clientY);
+          if(vi!==this.workbenchActive) this._activateView(vi);
+        }
         this._sph.radius = Math.max(15, Math.min(600, this._sph.radius * (e.deltaY>0?1.1:0.9)));
-        this.applyCam(camera) }, { passive:false });
+        this.applyCam(this._camera||camera) }, { passive:false });
       // 测量模式：点击模型表面拾取点（拖拽不触发）
       el.addEventListener('click', e=>{
         if(moved || e.button!==0) return;
@@ -2275,6 +2352,94 @@ export default {
       if(this._quadOverlay){ this._scene.remove(this._quadOverlay); this._disposeObj(this._quadOverlay); this._quadOverlay=null }
       if(this.quadOn) this._buildQuadOverlay();
     },
+    /* ============ 工作窗视图（多视口，scissor 分区渲染） ============
+       单个 renderer/canvas 上用 scissor 切成多个子窗，每个子窗独立相机与视角。
+       交互只在活动子窗生效：鼠标落下时按坐标找到子窗、把它的 sph/target 同步到
+       全局 this._sph/_target 供现有交互逻辑复用。 */
+    setWorkbenchLayout(layout){
+      this.workbenchLayout=layout; this.workbenchMenu=false; this.wbenchMax=-1;
+      this.workbenchActive=0;
+      const n=layout==='single'?1:(layout==='quad'?4:(layout==='three'?3:2));
+      const vp=this.$refs.vp, W=(vp&&vp.clientWidth)||1, H=(vp&&vp.clientHeight)||1;
+      // 每次切布局都用新布局的默认视角（不能复用上次的角度，长度相同时会串）
+      const DEF={single:['Perspective'],h2:['Perspective','Front'],v2:['Perspective','Right'],
+        quad:['Perspective','Front','Right','Top'],three:['Perspective','Front','Right']};
+      const angles=(DEF[layout]||['Perspective']).slice();
+      this.workbenchAngles=angles.slice();
+      const ANG={ Perspective:[0.9553,Math.PI/4], Front:[Math.PI/2,0], Back:[Math.PI/2,Math.PI],
+                  Right:[Math.PI/2,Math.PI/2], Left:[Math.PI/2,-Math.PI/2], Top:[0.0001,0], Bottom:[Math.PI-0.0001,0] };
+      this._wbStates=[];
+      for(let i=0;i<n;i++){
+        let cam;
+        if(i===0 && this._camera){ cam=this._camera }
+        else{
+          cam=new THREE.PerspectiveCamera(32,W/H,0.1,4000);
+        }
+        const [phi,theta]=ANG[angles[i]]||ANG.Perspective;
+        this._wbStates.push({
+          cam, sph:new THREE.Spherical(this._home.r||95,phi,theta),
+          target:new THREE.Vector3(), angle:angles[i],
+        });
+      }
+      // 活动窗 = 0，把它的状态设为全局，供交互与 ViewCube 复用
+      this._activateView(0);
+    },
+    _activateView(i){
+      if(!this._wbStates||!this._wbStates[i]) return;
+      this.workbenchActive=i;
+      const st=this._wbStates[i];
+      this._sph=st.sph; this._target=st.target; this._camera=st.cam;
+      this.applyCam(st.cam);
+    },
+    setActiveView(i){ if(this.workbenchLayout==='single')return; this._activateView(i) },
+    /* 鼠标坐标落在哪个子窗（返回索引），考虑最大化 */
+    _viewAtPoint(clientX,clientY){
+      if(this.wbenchMax>=0) return this.wbenchMax;
+      const vp=this.$refs.vp; if(!vp) return 0;
+      const r=vp.getBoundingClientRect();
+      const fx=(clientX-r.left)/r.width, fy=(clientY-r.top)/r.height;
+      const L=this.workbenchLayout;
+      if(L==='h2') return fy<0.5?0:1;
+      if(L==='v2') return fx<0.5?0:1;
+      if(L==='quad') return (fy<0.5?0:2)+(fx<0.5?0:1);
+      if(L==='three'){ // 上大窗 + 下两窗
+        if(fy<0.5) return 0;
+        return fx<0.5?1:2;
+      }
+      return 0;
+    },
+    /* 每个子窗的屏幕矩形（比例 0~1），供 scissor 与 DOM 标签共用 */
+    wbRects(){
+      const L=this.workbenchLayout;
+      if(this.wbenchMax>=0){
+        const a=[];
+        for(let i=0;i<this.workbenchViews.length;i++) a.push(i===this.wbenchMax?[0,0,1,1]:[0,0,0,0]);
+        return a;
+      }
+      if(L==='h2') return [[0,0,1,.5],[0,.5,1,.5]];
+      if(L==='v2') return [[0,0,.5,1],[.5,0,.5,1]];
+      if(L==='quad') return [[0,0,.5,.5],[.5,0,.5,.5],[0,.5,.5,.5],[.5,.5,.5,.5]];
+      if(L==='three') return [[0,0,1,.5],[0,.5,.5,.5],[.5,.5,.5,.5]];
+      return [[0,0,1,1]];
+    },
+    wbPaneStyle(id){
+      const r=this.wbRects()[id]||[0,0,1,1];
+      return {left:(r[0]*100)+'%', top:(r[1]*100)+'%', width:(r[2]*100)+'%', height:(r[3]*100)+'%'};
+    },
+    toggleMaxView(i){ if(this.workbenchLayout==='single')return; this.wbenchMax=this.wbenchMax===i?-1:i },
+    cycleViewAngle(i){
+      const order=['Perspective','Top','Front','Right','Back','Left','Bottom'];
+      const st=this._wbStates&&this._wbStates[i]; if(!st) return;
+      const k=(order.indexOf(st.angle)+1)%order.length;
+      st.angle=order[k];
+      const ANG={ Perspective:[0.9553,Math.PI/4], Front:[Math.PI/2,0], Back:[Math.PI/2,Math.PI],
+                  Right:[Math.PI/2,Math.PI/2], Left:[Math.PI/2,-Math.PI/2], Top:[0.0001,0], Bottom:[Math.PI-0.0001,0] };
+      const [phi,theta]=ANG[st.angle]||ANG.Perspective;
+      st.sph.phi=phi; st.sph.theta=theta; st.target.set(0,0,0);
+      // 更新响应式标签
+      this.$set(this.workbenchAngles,i,st.angle);
+      if(this.workbenchActive===i) this.applyCam(st.cam);
+    },
     fit(){ this._sph.radius = this._home.r || 95; this.applyCam(this._camera) },
     resetView(){ this._sph.set(this._home.r,this._home.phi,this._home.theta); this._target.set(0,0,0); this.applyCam(this._camera) },
     isoView(){ this._sph.set(this._home.r||95, 0.9553, Math.PI/4); this.applyCam(this._camera) },
@@ -3073,6 +3238,20 @@ export default {
 .cv-viewport{flex:1;position:relative;overflow:hidden;cursor:grab;
   background:radial-gradient(ellipse 78% 82% at 50% 44%,#76757f 0%,#67666f 42%,#54535c 74%,#43434b 100%)}
 .cv-viewport:active{cursor:grabbing}
+/* 工作窗视图：下拉菜单 */
+.cv-wb-wrap{position:relative}
+.cv-wb-menu{position:absolute;top:100%;right:0;z-index:30;background:#26292d;border:1px solid #45494f;border-radius:4px;
+  padding:4px;min-width:120px;box-shadow:0 8px 20px rgba(0,0,0,.45)}
+.cv-wb-menu button{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;background:transparent;border:none;
+  border-radius:3px;color:#c8ccd2;font-size:11px;cursor:pointer;text-align:left}
+.cv-wb-menu button:hover{background:#33363b}
+.cv-wb-menu button.on{background:#2e9d6e;color:#fff}
+/* 子窗边框 + 视角标签 */
+.cv-wb-pane{position:absolute;box-sizing:border-box;border:1px solid rgba(120,130,145,.35);pointer-events:none;z-index:3}
+.cv-wb-pane.active{border:2px solid #35b57f;box-shadow:inset 0 0 0 1px rgba(53,181,127,.3)}
+.cv-wb-tag{position:absolute;left:6px;top:5px;padding:2px 8px;background:rgba(28,30,33,.86);border:1px solid #45494f;
+  border-radius:3px;color:#dfe2e7;font-size:10px;cursor:pointer;pointer-events:auto}
+.cv-wb-pane.active .cv-wb-tag{border-color:#35b57f;color:#7fe0b0}
 .cv-hints{position:absolute;left:14px;top:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:8px 12px;font-size:11px;color:#c5c9cf;line-height:1.9;pointer-events:none}
 .cv-hints b{color:#9aa0a8;font-weight:400}
 .cv-format{position:absolute;left:14px;bottom:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:5px 10px;font-size:11px;color:#9fe3c4;pointer-events:none}
