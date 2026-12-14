@@ -30,7 +30,7 @@
     <!-- 工具行 -->
     <div class="cv-tools">
       <button class="cv-tool active-green" @click="cycleShade"><i class="el-icon-eleme"></i><div>{{ shadeLabel }}<em class="caret">▾</em></div><span class="hint">显示模式</span></button>
-      <button class="cv-tool" :class="{on:lightDraft}" @click="toggleLightDraft"><i class="el-icon-sunrise"></i><div>浅色工程图</div><span class="hint">等参线</span></button>
+      <button class="cv-tool" :class="{on:sceneLightOpen}" @click="sceneLightOpen=!sceneLightOpen"><i class="el-icon-sunny"></i><div>场景光照</div></button>
       <button class="cv-tool" @click="fit"><i class="el-icon-full-screen"></i><div>适应窗口</div><span class="hint">F</span></button>
       <button class="cv-tool" :class="{on:partsMode}" @click="toggleParts"><i class="el-icon-s-grid"></i><div>零件 / 图层</div><span class="hint">{{ parts.length ? partsVisibleCount+' / '+parts.length+' 件' : '分件着色' }}</span></button>
       <button class="cv-tool" @click="resetView"><i class="el-icon-refresh"></i><div>重置视图</div><span class="hint">Home</span></button>
@@ -42,7 +42,7 @@
       <button class="cv-tool" @click="isoView"><i class="el-icon-picture-outline"></i><div>设置轴测图</div></button>
     </div>
     <!-- 3D 视口 -->
-    <div class="cv-viewport" :class="{light:lightDraft}" ref="vp">
+    <div class="cv-viewport" ref="vp">
       <div class="cv-hints">
         <div><b>旋转:</b> 鼠标左键</div>
         <div><b>平移:</b> Shift+鼠标左键</div>
@@ -106,7 +106,25 @@
           <p class="sec-tip">条纹在接缝处断开=曲面不连续，转折=曲率突变。三向同时给横向、纵向与斜向三组条纹；粗细调亮带占比。</p>
         </div>
       </div>
-      <div v-if="quadOn && !lightDraft" class="cv-quad-tip">
+      <div v-if="sceneLightOpen" class="cv-analysis-panel cv-scene-light-panel" :style="panelStyle('light')">
+        <div class="an-head" @mousedown="startPanelDrag($event,'light')"><b>场景光照</b><div class="sl-head-actions" @mousedown.stop>
+          <button @click="undoSceneLight">撤销</button><button @click="resetSceneLightType">恢复</button>
+          <button @click="resetSceneLights">恢复默认</button><i class="el-icon-close" @click="sceneLightOpen=false"></i>
+        </div></div>
+        <div class="an-body sl-body">
+          <div class="sl-types">
+            <button v-for="t in sceneLightTypes" :key="t.id" :class="{on:sceneLightType===t.id}" @click="sceneLightType=t.id">
+              <i :class="sceneLights[t.id].enabled?'el-icon-success':'el-icon-remove-outline'"></i>{{ t.label }}
+            </button>
+          </div>
+          <div class="sl-row"><span>开启</span><input type="checkbox" v-model="activeSceneLight.enabled" @pointerdown="captureSceneLightUndo" @change="applySceneLights"/></div>
+          <div class="sl-row"><span>强度</span><input class="sl-range" type="range" min="0" max="20" step="0.05" v-model.number="activeSceneLight.intensity" @pointerdown="captureSceneLightUndo" @input="applySceneLights"/><b>{{ activeSceneLight.intensity.toFixed(2) }}</b></div>
+          <div class="sl-row"><span>颜色</span><input class="sl-color" type="color" v-model="activeSceneLight.color" @pointerdown="captureSceneLightUndo" @input="applySceneLights"/></div>
+          <div class="sl-row"><span>方位角</span><input class="sl-range" type="range" min="-180" max="180" step="1" v-model.number="activeSceneLight.azimuth" @pointerdown="captureSceneLightUndo" @input="applySceneLights"/><b>{{ activeSceneLight.azimuth }}</b></div>
+          <div class="sl-row"><span>俯仰</span><input class="sl-range" type="range" min="-85" max="85" step="1" v-model.number="activeSceneLight.elevation" @pointerdown="captureSceneLightUndo" @input="applySceneLights"/><b>{{ activeSceneLight.elevation }}</b></div>
+        </div>
+      </div>
+      <div v-if="quadOn" class="cv-quad-tip">
         <span>方形网格 · NURBS 等参线近似</span>
         <em>按曲面片拟合，非原始控制网</em>
       </div>
@@ -119,10 +137,10 @@
         <div class="mb-sub">{{ engineLabel }} 正在把 {{ extLabel }} 转换为可交互网格 · 大文件首次打开约 1–3 分钟，完成后自动切换为可实时旋转 / 缩放 / 测量 / 分析的 3D 模型</div>
       </div>
       <div class="cv-mesh-banner err" key="cv-mesh-fail" v-else-if="meshState==='failed' && !meshTri">
-        <div class="mb-row"><i class="el-icon-warning-outline"></i><b>真实几何转换未成功</b></div>
-        <div class="mb-sub">该文件可能不含可导出几何，或本机 {{ engineLabel }} 未就绪</div>
+        <div class="mb-row"><i class="el-icon-warning-outline"></i><b>{{ ext()==='wire'?'Alias 曲面网格未能生成':'真实几何转换未成功' }}</b></div>
+        <div class="mb-sub">{{ ext()==='wire'?'Alias 原生细分未能生成可显示网格；已完成渲染尝试后才显示此错误。':'该文件可能不含可导出几何，或本机 '+engineLabel+' 未就绪' }}</div>
         <div class="mb-acts">
-          <button class="mb-btn primary" @click="loadRealMesh(true)">重试转换</button>
+          <button class="mb-btn primary" @click="retryMesh">重试转换</button>
           <button class="mb-btn" v-if="ext()!=='wire'" @click="loadRealSnap(false)">查看 eDrawings 快照</button>
         </div>
       </div>
@@ -344,6 +362,13 @@ const MODEL_EXT = ['stl','obj','gltf','glb','ply']
 const MAX_INDIV = 300
 const FORMAT_LABEL = { stl:'STL 实体网格', obj:'OBJ 网格', gltf:'glTF 场景', glb:'glTF 二进制', ply:'PLY 点云/网格',
   wire:'WIRE 线框(Alias 专有)', catpart:'CATPart 专有格式' }
+const DEFAULT_SCENE_LIGHTS = {
+  key:{enabled:true,intensity:3,color:'#fff3df',azimuth:-45,elevation:58},
+  fill:{enabled:true,intensity:.9,color:'#c9d8ff',azimuth:135,elevation:22},
+  rim:{enabled:true,intensity:1.15,color:'#fff7e8',azimuth:155,elevation:38},
+  head:{enabled:true,intensity:.45,color:'#ffffff',azimuth:0,elevation:0},
+  ambient:{enabled:true,intensity:.85,color:'#e9edf5',azimuth:0,elevation:90}
+}
 
 export default {
   name: 'CadViewer',
@@ -359,6 +384,9 @@ export default {
     sectionClipOn:true, sectionPersist:true, sectionOutlineTris:0,
     /* 斑马纹：按法线生成明暗条带，检查曲面连续性；支持横向/纵向/三向 + 粗细 */
     zebraOn:false, zebraDir:'u', zebraFreq:12, zebraWidth:50,
+    sceneLightOpen:false, sceneLightType:'key', sceneLightUndo:null,
+    sceneLightTypes:[{id:'key',label:'主光'},{id:'fill',label:'辅光'},{id:'rim',label:'轮廓光'},{id:'head',label:'头灯'},{id:'ambient',label:'环境光'}],
+    sceneLights:JSON.parse(JSON.stringify(DEFAULT_SCENE_LIGHTS)),
     meshTol:0,
     /* 零件 / 图层：parts 只放 UI 需要的数据（不含 three 对象，避免深层响应式代理 Object3D） */
     partsMode:false, parts:[], partsState:'idle', partsError:'', partsCost:0, partSearch:'', partSel:'',
@@ -442,6 +470,7 @@ export default {
     hoverSp:null, hoverEdgeSp:null, hoverKindLabel:'' } },
   computed:{
     shadeLabel(){ return this.shadeLabels[this.shadeMode] },
+    activeSceneLight(){ return this.sceneLights[this.sceneLightType]||this.sceneLights.key },
     /* 当前拾取粒度：显示在「选择」菜单上，避免误以为点一下就是选面 */
     selModeName(){ return {all:'全部', face:'面', edge:'边', point:'点'}[this.selectMode]||'全部' },
     engineLabel(){ return this.ext()==='wire' ? 'Alias' : 'eDrawings' },
@@ -583,6 +612,7 @@ export default {
     }; window.addEventListener('keydown',this._key) },
   beforeDestroy(){ window.removeEventListener('keydown',this._key);
     cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer); clearTimeout(this._namesTimer); clearTimeout(this._outlineTimer);
+    if(this._occtWorker){ this._occtWorker.terminate(); this._occtWorker=null }
     if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
     try{ this.clearSelection() }catch(e){}
     if(this._renderer){ this._renderer.dispose(); this._renderer.domElement.remove() } },
@@ -613,9 +643,11 @@ export default {
       // 高分屏最多 2 倍像素比：轮廓锯齿明显少，又不至于在 4K 屏上把 67 万面拖爆
       renderer.setSize(W,H); renderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
       vp.appendChild(renderer.domElement);
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x8e8d99, 1.2));
-      const d = new THREE.DirectionalLight(0xffffff, .8); d.position.set(60,95,45); scene.add(d);
-      const d2 = new THREE.DirectionalLight(0xdfe6ff, .3); d2.position.set(-70,40,-55); scene.add(d2);
+      const key=new THREE.DirectionalLight(0xffffff,0), fill=new THREE.DirectionalLight(0xffffff,0), rim=new THREE.DirectionalLight(0xffffff,0);
+      const head=new THREE.PointLight(0xffffff,0,0,2), ambient=new THREE.HemisphereLight(0xe9edf5,0x777783,0);
+      [key,fill,rim].forEach(l=>{ scene.add(l); scene.add(l.target) });
+      scene.add(head); scene.add(ambient);
+      this._lightRig={key,fill,rim,head,ambient};
       // 环境反射：金属/车漆没有 envMap 会渲染成死黑，用程序化室内环境生成（不依赖 HDR 文件）。
       // 注意不能挂到 scene.environment：那样连普通塑料/分件色都会被 IBL 洗白，颜色发灰。
       // 这里只把贴图交给高 metalness 的材质当 envMap 用。
@@ -631,13 +663,40 @@ export default {
       // 相机轨道：默认标准等轴测视图（同时看到 TOP / FRONT / RIGHT 三面）
       this._sph = new THREE.Spherical(95, 0.9553, Math.PI/4);
       this._target = new THREE.Vector3(0,0,0);
+      this.applySceneLights();
       this._home = { r:95, phi:0.9553, theta:Math.PI/4 };
       this.applyCam(camera);
       this.bindControls(renderer.domElement, vp, camera);
       this._resize = ()=>{ const w=vp.clientWidth,h=vp.clientHeight;
         camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h) };
       window.addEventListener('resize', this._resize);
-      const animate = ()=>{ this._raf = requestAnimationFrame(animate); renderer.render(scene,camera);
+      const animate = ()=>{ this._raf = requestAnimationFrame(animate);
+        if(this._lightRig&&this._lightRig.head) this._lightRig.head.position.copy(camera.position);
+        try{ renderer.render(scene,camera) }
+        catch(e){
+          console.error('[CadViewer] render failed:',e)
+          // A stale/partial CAD helper can reach Three.js without a backing typed array.
+          // Isolate malformed drawables once, then keep rendering the valid Alias surfaces.
+          let removed=0;
+          scene.traverse(o=>{
+            const geo=o.geometry;
+            if(!o.visible||!geo) return;
+            const attrs=geo.attributes||{};
+            // OCCT can emit an empty/malformed index wrapper for a few trimmed patches;
+            // render them as non-indexed geometry instead of passing an undefined array to WebGL.
+            if(geo.index&&!ArrayBuffer.isView(geo.index.array)) geo.setIndex(null);
+            const invalid=Object.keys(attrs).some(key=>!attrs[key]||!ArrayBuffer.isView(attrs[key].array)||attrs[key].array.byteLength===0)
+              || (geo.index&&(!ArrayBuffer.isView(geo.index.array)||geo.index.array.byteLength===0));
+            if(invalid){
+              o.visible=false; removed++;
+              console.warn('[CadViewer] skipped invalid drawable:',o.name||o.type,
+                Object.keys(attrs).map(k=>`${k}:${attrs[k]&&attrs[k].array&&attrs[k].array.constructor&&attrs[k].array.constructor.name||'missing'}:${attrs[k]&&attrs[k].array&&attrs[k].array.length||0}`).join(','),
+                geo.index&&geo.index.array&&geo.index.array.constructor&&geo.index.array.constructor.name||'no-index');
+            }
+          });
+          if(removed){ try{ renderer.render(scene,camera) }catch(retryError){ console.error('[CadViewer] render retry failed:',retryError) } }
+          else console.error('[CadViewer] render failed without an invalid geometry attribute:',e);
+        }
         if(this.measureMode) this.updateAnno(camera, vp);
       };
       animate();
@@ -659,7 +718,8 @@ export default {
       if (this.isProprietary(ext)) {
         this.loading = false;                                  // 交给统一等待态，避免“模型解析中”文字重叠
         this.formatTag = (FORMAT_LABEL[ext]||'专有 CAD') + ' · 解析中';
-        this.loadRealMesh(false, true);   // 真实几何：eDrawings/Alias->STL->three.js 实时渲染
+        if(ext==='wire') this.loadAliasNativeMesh(false)
+        else this.loadRealMesh(false, true)
         return;
       }
       if (ext==='stl') {
@@ -692,6 +752,29 @@ export default {
         this.fallback(group, ext);
       }
     },
+    async loadAliasNativeMesh(refresh){
+      this.loading=true; this.meshState='converting'; this.formatTag='Alias 原生曲面 · 初始化'
+      const tok=localStorage.getItem('orange_token')||''
+      try{
+        const request=async()=>fetch(`/api/asset-server/asset/${this.asset.id}/alias-mesh${refresh?'?refresh=1':''}`,{headers:{Authorization:'Bearer '+tok},cache:'no-store'})
+        let res=await request(), tries=0
+        while(res.status===202 && tries++<450){
+          this.formatTag='Alias 原生曲面细分 · '+Math.round(tries*2.5)+'s'
+          await new Promise(resolve=>setTimeout(resolve,2500)); res=await request()
+        }
+        if(!res.ok){ const j=await res.json().catch(()=>({})); throw new Error(j.msg||j.detail||'Alias 网格生成失败') }
+        this._takeMeshTol(res)
+        this.formatTag='Alias 原生曲面网格 · 加载中'
+        const buffer=await res.arrayBuffer()
+        if(!this.applyMeshBuffer(buffer)) throw new Error('Alias 原生曲面网格无效')
+        this.meshState='ready'; this.isProxy=false; this.loading=false
+      }catch(e){
+        console.error('[CadViewer] Alias native tessellation failed:',e)
+        this.loading=false; this.meshState='failed'; this.formatTag='Alias 曲面预览失败'
+        this.$message({type:'error',duration:10000,message:'Alias 网页曲面预览失败：'+(e.message||e)})
+      }
+    },
+    retryMesh(){ if(this.ext()==='wire') this.loadAliasNativeMesh(true); else this.loadRealMesh(true) },
     fallback(group, ext){
       if (ext && CAT_EXT.includes(ext)) this.formatTag = FORMAT_LABEL.catpart;
       else if (ext && ext!=='wire') this.formatTag = '';
@@ -724,6 +807,21 @@ export default {
       try{
         const meshes=(this._meshes||[]).filter(o=>o.isMesh && o.geometry && o.geometry.attributes.position);
         if(!meshes.length) return;
+        const triangleCount=meshes.reduce((sum,m)=>sum+(m.geometry.index?m.geometry.index.count:m.geometry.attributes.position.count)/3,0);
+        // Full per-triangle area/volume/centroid analysis is synchronous and can block the
+        // browser for dense Alias tessellations. Keep the preview interactive and report the
+        // reliable mesh counts + bounding dimensions; defer expensive analysis for smaller CAD.
+        if(triangleCount>1500000){
+          const box=new THREE.Box3(); let verts=0;
+          meshes.forEach(m=>{
+            const pos=m.geometry.attributes.position; verts+=pos.count;
+            if(!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+            if(m.geometry.boundingBox&&!m.geometry.boundingBox.isEmpty()) box.union(m.geometry.boundingBox);
+          });
+          const size=box.getSize(new THREE.Vector3());
+          this.analysis={verts,tris:Math.round(triangleCount),meshes:meshes.length,size,area:0,volume:0,center:box.getCenter(new THREE.Vector3()),zUp:!!this._zUp};
+          return;
+        }
         let verts=0, tris=0, area=0, vol=0;
         const a=new THREE.Vector3(), b=new THREE.Vector3(), c=new THREE.Vector3(), ab=new THREE.Vector3(), ac=new THREE.Vector3(), cross=new THREE.Vector3();
         const centroid=new THREE.Vector3(); let cw=0;
@@ -1510,63 +1608,84 @@ export default {
       };
       window.addEventListener('mousemove',move); window.addEventListener('mouseup',up);
     },
-    cycleShade(){ this.shadeMode=(this.shadeMode+1)%4;
+    cycleShade(){
+      const wasAliasWire=this.ext()==='wire' && this.shadeMode===0;
+      this.shadeMode=(this.shadeMode+1)%4;
+      const aliasWire=this.ext()==='wire' && this.shadeMode===0;
+      if(aliasWire){
+        this._aliasWireGridBefore=this.gridOn;
+        this.gridOn=false;
+        if(this._grid) this._grid.visible=false;
+      }else if(wasAliasWire && this._grid){
+        this.gridOn=this._aliasWireGridBefore!==false;
+        this._grid.visible=this.gridOn;
+      }
       (this._meshes||[]).forEach(o=>{
-        if(o.isMesh && o.material){ o.material.wireframe = this.shadeMode===0 }
+        if(o.isMesh && o.material){
+          // OBJ/CVM 三角边会把车身变成密集的三角网。Alias 的线框模式改为
+          // 保留深度缓冲但不绘制曲面填充，再叠加曲面边界和稀疏曲面走向线。
+          if(this.ext()==='wire'){
+            o.material.wireframe=false;
+            o.material.colorWrite=!aliasWire;
+            o.material.needsUpdate=true;
+          }else o.material.wireframe=this.shadeMode===0;
+        }
       });
+      if(aliasWire){
+        if(!this.quadOn){ this._aliasWireAutoQuad=true; this.toggleQuad() }
+        if(this._quadOverlay){
+          this._quadOverlay.visible=true;
+          this._quadOverlay.material.depthTest=false;
+          this._quadOverlay.material.color.setHex(0x22262b);
+          this._quadOverlay.material.opacity=.9;
+        }
+        (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[]))
+          .forEach(w=>{ if(w&&w.material) w.material.depthTest=false });
+      }else if(wasAliasWire && this._aliasWireAutoQuad){
+        this._aliasWireAutoQuad=false;
+        if(this.quadOn) this.toggleQuad();
+      }
+      if(!aliasWire && this._quadOverlay&&this._quadOverlay.material){
+        this._quadOverlay.material.depthTest=true;
+      }
+      if(!aliasWire && this.ext()==='wire'){
+        (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[]))
+          .forEach(w=>{ if(w&&w.material) w.material.depthTest=true });
+      }
       // 0 线框 / 1 着色+边线 / 2 纯着色 / 3 半透明 —— 只有纯着色时藏边线
       const hideWire = this.shadeMode===2;
       (this._wires && this._wires.length ? this._wires : (this._wire?[this._wire]:[]))
         .forEach(w=>{ if(w) w.visible = !hideWire });
       this.applyLook(); },
     toggleGrid(){ this.gridOn=!this.gridOn; this._grid.visible = this.gridOn },
-    /* 浅色工程图（对齐 product.sharecreators.cn 的展示效果）：
-       浅灰白背景 + 米色半透明车身 + 深色等参线网。等参线是沿 CAD 曲面 U/V
-       方向的网格线（NURBS 骨架），后端已按曲面 PCA 栅格化存进 CVM1 的 coarseSegs，
-       这里直接画成深色细线；分件线同步调深，栅格地板藏掉，整体像工程示意图。 */
-    toggleLightDraft(){
-      this.lightDraft=!this.lightDraft;
-      if(this.lightDraft){
-        // 记住进入前的面板状态，退出时精确还原（不误关用户自己开的等参线）
-        this._gridVisibleBefore=this.gridOn;
-        this._quadOnBefore=this.quadOn;
-        this.gridOn=false; this._grid.visible=false;
-        if(!this.quadOn) this.toggleQuad();
-      }else{
-        this.gridOn=this._gridVisibleBefore!==false;
-        this._grid.visible=this.gridOn;
-        if(this.quadOn!==this._quadOnBefore) this.toggleQuad();
-      }
-      this.applyLook();
-      this.applyDraftWires();
+    captureSceneLightUndo(){ this.sceneLightUndo=JSON.parse(JSON.stringify(this.sceneLights)) },
+    undoSceneLight(){
+      if(!this.sceneLightUndo) return;
+      this.sceneLights=JSON.parse(JSON.stringify(this.sceneLightUndo)); this.sceneLightUndo=null; this.applySceneLights();
     },
-    /* 浅色模式下把分件线/等参线改成深灰棕（浅底上的深色细线），退出还原 */
-    applyDraftWires(){
-      const dark=this.lightDraft;
-      const wireColor=dark?0x5b5348:0x22262b;
-      const wireOpacity=dark?.85:.95;
-      const isoColor=dark?0x6b6256:0x5fe0a4;
-      const isoOpacity=dark?.55:.75;
-      const setWire=w=>{
-        if(!w||!w.material) return;
-        w.material.color.setHex(wireColor);
-        w.material.opacity=wireOpacity;
-      };
-      (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[])).forEach(setWire);
-      (this._meshes||[]).forEach(o=>{
-        const w=o.isMesh&&o.userData&&o.userData.wire;
-        if(w) setWire(w);
-      });
-      this.parts.forEach(p=>{
-        const e=this._partMap&&this._partMap[p.id];
-        if(e&&e.mesh&&e.mesh.userData.wire) setWire(e.mesh.userData.wire);
-      });
-      if(this._quadOverlay&&this._quadOverlay.material){
-        this._quadOverlay.material.color.setHex(isoColor);
-        this._quadOverlay.material.opacity=isoOpacity;
-      }
+    resetSceneLightType(){
+      this.captureSceneLightUndo();
+      this.$set(this.sceneLights,this.sceneLightType,JSON.parse(JSON.stringify(DEFAULT_SCENE_LIGHTS[this.sceneLightType])));
+      this.applySceneLights();
     },
-
+    resetSceneLights(){
+      this.captureSceneLightUndo(); this.sceneLights=JSON.parse(JSON.stringify(DEFAULT_SCENE_LIGHTS)); this.applySceneLights();
+    },
+    applySceneLights(){
+      const rig=this._lightRig, configs=this.sceneLights;
+      if(!rig) return;
+      const target=this._target||new THREE.Vector3();
+      ['key','fill','rim'].forEach(id=>{
+        const cfg=configs[id], light=rig[id]; if(!cfg||!light) return;
+        const az=THREE.MathUtils.degToRad(cfg.azimuth), el=THREE.MathUtils.degToRad(cfg.elevation), radius=140;
+        light.visible=!!cfg.enabled; light.intensity=cfg.intensity; light.color.set(cfg.color);
+        light.target.position.copy(target);
+        light.position.set(target.x+Math.cos(el)*Math.cos(az)*radius,
+          target.y+Math.sin(el)*radius,target.z+Math.cos(el)*Math.sin(az)*radius);
+      });
+      const h=configs.head; rig.head.visible=!!h.enabled; rig.head.intensity=h.intensity; rig.head.color.set(h.color);
+      const a=configs.ambient; rig.ambient.visible=!!a.enabled; rig.ambient.intensity=a.intensity; rig.ambient.color.set(a.color);
+    },
     /* ==================== 浮动面板拖动 ====================
        CATIA 的「测量间距」对话框可以随手拖到不挡模型的位置，这里同款处理：
        按住面板标题栏拖动，位置记在 this._panelPos[key] 里，面板关闭再打开
@@ -1676,7 +1795,12 @@ export default {
           color:0x8e9aab, metalness:0.05, roughness:0.9,
           side:THREE.DoubleSide, polygonOffset:true,
           polygonOffsetFactor:-2, polygonOffsetUnits:-2});
-        this._sectionFill=new THREE.Mesh(new THREE.BufferGeometry(), m);
+        // Three.js still validates geometry attributes during render setup, even while the
+        // section cap is hidden. Give the placeholder a valid empty position buffer until
+        // the section calculation replaces its geometry.
+        const sectionFillGeo=new THREE.BufferGeometry();
+        sectionFillGeo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+        this._sectionFill=new THREE.Mesh(sectionFillGeo, m);
         this._sectionFill.renderOrder=2;
         this._sectionFill.visible=false;
         this._scene.add(this._sectionFill);
@@ -2393,8 +2517,9 @@ export default {
       this._wires=[]; this._partGroup=null; this._partMap={}; this._frag=null; this._isoId=null;
       this._edgeSets=null; this.parts=[]; this.fragCount=0; this.fragFaces=0; this.partsState='idle';
       this.meshTri=tris;
-      const src = this.ext()==='wire' ? 'Alias 真实几何' : 'eDrawings 真实几何';
-      this.formatTag='STL 实体网格 · '+src+'（'+tris.toLocaleString()+' 面'
+      const alias=this.ext()==='wire';
+      const src = alias ? 'Alias 原生曲面' : 'eDrawings 真实几何';
+      this.formatTag=(alias?'Alias 曲面网格 · ':'STL 实体网格 · ')+src+'（'+tris.toLocaleString()+' 面'
         + (this._faceCount?(' / '+this._faceCount.toLocaleString()+' 个曲面'):'')
         + (this.meshTol>0?(' · 精度 '+String(+this.meshTol.toFixed(3))+' mm'):'')
         + (this._quadEdges&&this._quadEdges.length?(' · 方形网 '+Math.round(this._quadEdges.length/4).toLocaleString()+' 段'):'')+'）';
@@ -2445,12 +2570,6 @@ export default {
     /* 零件的最终颜色：手工指定 > 自动分件色 / 统一颜色 */
     effColorHex(p){
       const preset=this.matPresets[this.matPreset]||this.matPresets.white;
-      // 浅色工程图：整车统一米色（参考站点的浅褐车身），忽略统一材质预设，
-      // 但保留手工指定的零件色，方便分件核查
-      if(this.lightDraft){
-        if(p&&p.color!=null) return p.color;
-        return 0xd9cbb2;
-      }
       if(p){ if(p.color!=null) return p.color }
       else if(this.fragColor!=null) return this.fragColor;
       if(this.partColorMode==='auto' && p) return p.auto;
@@ -2539,26 +2658,20 @@ export default {
     applyLook(){
       const preset=this.matPresets[this.matPreset]||this.matPresets.white;
       const xray=this.shadeMode===3;
-      // 浅色工程图：米色 + 轻度半透明（能隐约看到内侧结构，像参考站点的浅褐车身）
-      const draft=this.lightDraft;
       const paint=(mat,hex)=>{
         if(!mat) return;
         mat.color.setHex(hex);
-        mat.metalness=draft?.02:preset.metalness;
-        mat.roughness=draft?.78:preset.roughness;
-        mat.envMap=(!draft&&preset.metalness>.3)?(this._envTex||null):null;
+        mat.metalness=preset.metalness; mat.roughness=preset.roughness;
+        mat.envMap=preset.metalness>.3?(this._envTex||null):null;
         mat.envMapIntensity=preset.envInt||1;
-        const alpha=draft?.82:1;
-        mat.transparent=xray||draft;
-        mat.opacity=xray?.34:(draft?alpha:1);
-        mat.depthWrite=!xray;
+        mat.transparent=xray; mat.opacity=xray?.34:1; mat.depthWrite=!xray;
         mat.side=THREE.DoubleSide; mat.needsUpdate=true;
       };
       if(this.parts.length || this._frag){
         this.parts.forEach(p=>{ const e=this._partMap&&this._partMap[p.id]; if(e) paint(e.mesh.material, this.effColorHex(p)) });
         if(this._frag) paint(this._frag.mesh.material, this.effColorHex(null));
       } else {
-        (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, draft?this.effColorHex(null):preset.color) });
+        (this._meshes||[]).forEach(o=>{ if(o.isMesh) paint(o.material, preset.color) });
       }
     },
     /* 拉取「用户改过的零件名」，失败不阻断看图（只是名字回到「零件 N」） */
@@ -2866,18 +2979,13 @@ export default {
 .caret{font-size:9px;margin-left:3px}
 .cv-viewport{flex:1;position:relative;overflow:hidden;cursor:grab;
   background:radial-gradient(ellipse 78% 82% at 50% 44%,#76757f 0%,#67666f 42%,#54535c 74%,#43434b 100%)}
-.cv-viewport.light{background:radial-gradient(ellipse 82% 88% at 50% 42%,#f4f5f8 0%,#e8ebf0 48%,#d9dde5 100%)}
-.cv-viewport.light .cv-hints,.cv-viewport.light .cv-format{background:rgba(255,255,255,.82);border-color:#c3c8d1;color:#5a616c}
-.cv-viewport.light .cv-hints b{color:#3d444e}
-.cv-viewport.light .cv-format{color:#2e8a5c}
-.cv-viewport.light .cv-measure-layer{filter:none}
 .cv-viewport:active{cursor:grabbing}
 .cv-hints{position:absolute;left:14px;top:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:8px 12px;font-size:11px;color:#c5c9cf;line-height:1.9;pointer-events:none}
 .cv-hints b{color:#9aa0a8;font-weight:400}
 .cv-format{position:absolute;left:14px;bottom:14px;background:rgba(20,20,22,.82);border:1px solid #3a3d41;border-radius:4px;padding:5px 10px;font-size:11px;color:#9fe3c4;pointer-events:none}
 .cv-sel-tip{position:absolute;right:14px;bottom:14px;background:rgba(28,51,41,.92);border:1px solid #35b57f;border-radius:4px;padding:5px 10px;font-size:11px;color:#5fe0a4;pointer-events:none}
 .cv-sel-tip i{margin-right:5px}
-.cv-cube-wrap{position:absolute;right:22px;top:22px;width:74px;height:74px;pointer-events:none}
+.cv-cube-wrap{position:absolute;right:22px;top:22px;width:74px;height:74px;pointer-events:none;z-index:20}
 .cv-axis{position:absolute;left:-26px;top:46px;width:1px;height:1px;pointer-events:none}
 .cv-axis i{position:absolute;left:0;bottom:0;width:2px;border-radius:1px;transform-origin:0 100%}
 .cv-axis i::after{content:'';position:absolute;left:-3px;top:-6px;border:4px solid transparent;border-bottom:7px solid currentColor}
@@ -2998,6 +3106,23 @@ export default {
 .cmp-foot span:first-child{cursor:pointer;color:#ff8a8a}
 .cmp-foot span:first-child:hover{color:#ff5a5a}
 .cv-analysis-panel{position:absolute;right:16px;top:16px;width:258px;background:rgba(28,30,33,.94);border:1px solid #3a3d41;border-radius:6px;color:#d5d8dc;overflow:hidden}
+.cv-scene-light-panel{width:min(400px,calc(100vw - 24px));z-index:60;box-shadow:0 8px 26px rgba(0,0,0,.42)}
+.cv-scene-light-panel .an-head{min-height:42px;padding:8px 12px;font-size:12px}
+.sl-head-actions{display:flex;align-items:center;gap:5px}
+.sl-head-actions button{padding:3px 8px;border:1px solid #45494f;border-radius:3px;background:#2b2e32;color:#aeb3bb;font-size:10px;cursor:pointer}
+.sl-head-actions button:hover{border-color:#35b57f;color:#e5eee9}
+.sl-head-actions i{margin-left:4px}
+.sl-body{padding:8px 10px 10px;max-height:none;overflow:visible}
+.sl-types{display:flex;gap:4px;align-items:center;margin:0 0 8px}
+.sl-types button{display:flex;align-items:center;gap:4px;flex:1;justify-content:center;min-width:0;padding:5px 4px;border:1px solid #3b3e43;border-radius:4px;background:#25272a;color:#aeb3bb;font-size:10px;white-space:nowrap;cursor:pointer}
+.sl-types button i{font-size:9px;color:#35b57f}
+.sl-types button.on{border-color:#35b57f;background:#1c3329;color:#e1f4e9}
+.sl-row{display:grid;grid-template-columns:62px minmax(80px,1fr) 42px;align-items:center;gap:8px;min-height:27px;padding:1px 2px;color:#b9bdc3;font-size:11px}
+.sl-row>span{white-space:nowrap}
+.sl-row>b{font-size:10px;color:#969ba3;text-align:right;font-weight:400;font-variant-numeric:tabular-nums}
+.sl-row input[type=checkbox]{grid-column:2;justify-self:start;width:15px;height:15px;margin:0;accent-color:#35b57f;cursor:pointer}
+.sl-range{grid-column:2;width:100%;height:16px;margin:0;accent-color:#35b57f;cursor:pointer}
+.sl-color{grid-column:2;width:44px;height:25px;padding:2px;border:1px solid #4a4d52;border-radius:3px;background:#27292d;cursor:pointer}
 .an-head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid #303236;font-size:12px;color:#e4e6ea;cursor:move;user-select:none}
 .an-head i{cursor:pointer}
 .an-head:active{cursor:grabbing}
