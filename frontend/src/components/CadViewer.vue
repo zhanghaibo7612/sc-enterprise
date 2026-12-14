@@ -1632,25 +1632,47 @@ export default {
         }
       });
       if(aliasWire){
+        // Alias 线框：填充面 colorWrite=false 但仍写深度，线框保持 depthTest=true，
+        // 让正面遮挡背面——否则内外线全透叠成一团乱麻、车轮变实心黑块。
+        // 等参线抽稀(1/6)并调亮，得到参考图那种干净的曲面走向线框。
         if(!this.quadOn){ this._aliasWireAutoQuad=true; this.toggleQuad() }
+        // 用线框专用抽稀重建覆盖层（普通「曲面网格」仍画全部）
+        if(this._quadOverlay){
+          const old=this._quadOverlay;
+          this._quadOverlay=null;
+          this._scene.remove(old); this._disposeObj(old);
+        }
+        this._buildQuadOverlay(true);
         if(this._quadOverlay){
           this._quadOverlay.visible=true;
-          this._quadOverlay.material.depthTest=false;
-          this._quadOverlay.material.color.setHex(0x22262b);
-          this._quadOverlay.material.opacity=.9;
+          this._quadOverlay.material.depthTest=true;
+          this._quadOverlay.material.color.setHex(0xb8c0cc);
+          this._quadOverlay.material.opacity=.95;
         }
         (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[]))
-          .forEach(w=>{ if(w&&w.material) w.material.depthTest=false });
-      }else if(wasAliasWire && this._aliasWireAutoQuad){
-        this._aliasWireAutoQuad=false;
-        if(this.quadOn) this.toggleQuad();
-      }
-      if(!aliasWire && this._quadOverlay&&this._quadOverlay.material){
-        this._quadOverlay.material.depthTest=true;
-      }
-      if(!aliasWire && this.ext()==='wire'){
-        (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[]))
           .forEach(w=>{ if(w&&w.material) w.material.depthTest=true });
+      }else if(wasAliasWire){
+        // 退出线框：恢复全量等参线覆盖层（若之前是自动开的则关掉）
+        if(this._aliasWireAutoQuad){
+          this._aliasWireAutoQuad=false;
+          if(this.quadOn) this.toggleQuad();
+          // 线框用的抽稀覆盖层要销毁，避免用户之后手动开「曲面网格」时复用它
+          if(this._quadOverlay){
+            const old=this._quadOverlay;
+            this._quadOverlay=null;
+            this._scene.remove(old); this._disposeObj(old);
+          }
+        }else if(this.quadOn && this._quadOverlay){
+          const old=this._quadOverlay;
+          this._quadOverlay=null;
+          this._scene.remove(old); this._disposeObj(old);
+          this._buildQuadOverlay(false);
+          if(this._quadOverlay){
+            this._quadOverlay.material.depthTest=true;
+            this._quadOverlay.material.color.setHex(0x5fe0a4);
+            this._quadOverlay.material.opacity=.75;
+          }
+        }
       }
       // 0 线框 / 1 着色+边线 / 2 纯着色 / 3 半透明 —— 只有纯着色时藏边线
       const hideWire = this.shadeMode===2;
@@ -2144,16 +2166,39 @@ export default {
         this.$message.warning('当前模型没有四边形网格数据，请重新生成网格缓存');
       }
     },
-    _buildQuadOverlay(){
+    _buildQuadOverlay(wireDraft){
       let arr=null;
       // 首选 v4 稀疏曲面网：后端按曲面 PCA 栅格化， line 端点已是 CAD 毫米坐标，
       // 只需跟着几何一起做 rotateX(-90°) 的 Z-up→Y-up 变换。
       const c=this._coarseGrid;
       if(c&&c.length){
-        arr=new Float32Array(c.length);
-        for(let i=0;i<c.length;i+=3){
-          arr[i]=c[i]; arr[i+1]=c[i+2]; arr[i+2]=-c[i+1];
+        // 用主网格（干净）的包围盒定阈值，不能用 coarseGrid 自己的：
+        // 后端 PCA 栅格化偶尔混入原点级的巨型脏点，把包围盒撑到公里级，
+        // 线框模式下这些跨越全场的长直线会横穿画面。两端点都必须在模型附近。
+        const mg=this._mesh&&this._mesh.geometry;
+        if(mg) mg.computeBoundingBox();
+        const bb=mg&&mg.boundingBox;
+        const ctr=bb?bb.getCenter(new THREE.Vector3()):new THREE.Vector3();
+        const diag=bb?bb.getSize(new THREE.Vector3()).length():1;
+        // CAD 坐标是 Z-up(mm)，主网格已 rotateX(-90°) 变成 Y-up；这里 coarse 还是 CAD 坐标
+        // （x, y=宽, z=高），转成与 ctr(three Y-up) 同一坐标再比：cx=cad.x, cy=cad.z, cz=-cad.y
+        const lim=diag*0.6, maxLen=diag*0.06;
+        const inside=(x,y,z)=>{
+          const dx=x-ctr.x, dy=z-ctr.y, dz=-y-ctr.z;
+          return dx*dx+dy*dy+dz*dz < lim*lim;
+        };
+        const out=[];
+        let kept=0;
+        const step=wireDraft?6:1;   // 线框模式抽稀，避免 110 万段糊成一团
+        for(let i=0;i<c.length;i+=6){
+          if(!inside(c[i],c[i+1],c[i+2]) || !inside(c[i+3],c[i+4],c[i+5])) continue;
+          const dx=c[i+3]-c[i], dy=c[i+4]-c[i+1], dz=c[i+5]-c[i+2];
+          if(dx*dx+dy*dy+dz*dz > maxLen*maxLen) continue;
+          if((kept++%step)!==0) continue;
+          // CAD Z-up(mm) -> three.js Y-up：x=x, y=z, z=-y
+          out.push(c[i],c[i+2],-c[i+1], c[i+3],c[i+5],-c[i+4]);
         }
+        arr=new Float32Array(out);
       }else{
         // 老缓存兜底：按面序抽稀真实四边形（每 8 个索引 = 一个方形）
         const q=this._quadEdges, geo=this._fullGeo;
