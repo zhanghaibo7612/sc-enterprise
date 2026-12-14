@@ -1646,8 +1646,8 @@ export default {
         if(this._quadOverlay){
           this._quadOverlay.visible=true;
           this._quadOverlay.material.depthTest=true;
-          this._quadOverlay.material.color.setHex(0xb8c0cc);
-          this._quadOverlay.material.opacity=.95;
+          this._quadOverlay.material.color.setHex(0xe0e6ee);
+          this._quadOverlay.material.opacity=1;
         }
         (this._wires&&this._wires.length?this._wires:(this._wire?[this._wire]:[]))
           .forEach(w=>{ if(w&&w.material) w.material.depthTest=true });
@@ -2187,16 +2187,64 @@ export default {
           const dx=x-ctr.x, dy=z-ctr.y, dz=-y-ctr.z;
           return dx*dx+dy*dy+dz*dz < lim*lim;
         };
-        const out=[];
-        let kept=0;
-        const step=wireDraft?6:1;   // 线框模式抽稀，避免 110 万段糊成一团
+        // 收集有效段（去掉脏点/长线）
+        const segs=[];
         for(let i=0;i<c.length;i+=6){
           if(!inside(c[i],c[i+1],c[i+2]) || !inside(c[i+3],c[i+4],c[i+5])) continue;
           const dx=c[i+3]-c[i], dy=c[i+4]-c[i+1], dz=c[i+5]-c[i+2];
           if(dx*dx+dy*dy+dz*dz > maxLen*maxLen) continue;
-          if((kept++%step)!==0) continue;
-          // CAD Z-up(mm) -> three.js Y-up：x=x, y=z, z=-y
-          out.push(c[i],c[i+2],-c[i+1], c[i+3],c[i+5],-c[i+4]);
+          segs.push(i);
+        }
+        let out;
+        if(wireDraft){
+          // 线框模式：把首尾相连的短段串成连续折线，再「整条」抽稀。
+          // 若按单段抽稀会把每条走向线打成孤立短划（看起来碎）。
+          const key=(x,y,z)=>Math.round(x)+','+Math.round(y)+','+Math.round(z);
+          const ends=segs.map(i=>[key(c[i],c[i+1],c[i+2]),key(c[i+3],c[i+4],c[i+5])]);
+          const byEnd=new Map();
+          ends.forEach((e,si)=>{
+            for(const k of e){ let l=byEnd.get(k); if(!l){l=[];byEnd.set(k,l)} l.push(si) }
+          });
+          const seen=new Uint8Array(segs.length);
+          const chains=[];
+          for(let si=0;si<segs.length;si++){
+            if(seen[si]) continue;
+            seen[si]=1;
+            const chain=[si];
+            // 从种子段的两端各向外扩展（每点最多接 2 段），串成一条连续折线
+            for(const seedDir of [0,1]){
+              let cur=si, atEnd=seedDir;
+              while(true){
+                const ek=ends[cur][atEnd];
+                const nb=byEnd.get(ek)||[];
+                let next=-1;
+                for(const n of nb){ if(!seen[n]){ next=n; break } }
+                if(next<0) break;
+                seen[next]=1; chain.push(next);
+                // next 从 ek 这端接上，下次要走它的另一端
+                atEnd=(ends[next][0]===ek)?1:0;
+                cur=next;
+              }
+            }
+            chains.push(chain);
+          }
+          out=[];
+          // 只保留较长的折线（连续的走向线），丢掉大量短碎线。
+          // 阈值按折线长度的 90 分位取，保证不同模型自适应。
+          const sorted=chains.map(ch=>ch.length).sort((a,b)=>a-b);
+          const minLen=Math.max(8, sorted[Math.floor(sorted.length*0.9)]||8);
+          for(const chain of chains){
+            if(chain.length<minLen) continue;
+            for(const si of chain){
+              const i=segs[si];
+              out.push(c[i],c[i+2],-c[i+1], c[i+3],c[i+5],-c[i+4]);
+            }
+          }
+        }else{
+          out=[];
+          for(const i of segs){
+            out.push(c[i],c[i+2],-c[i+1], c[i+3],c[i+5],-c[i+4]);
+          }
         }
         arr=new Float32Array(out);
       }else{
