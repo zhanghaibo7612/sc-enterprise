@@ -523,7 +523,9 @@ def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None, qedges=None, coarse
     raw += b" " * ((-len(raw)) % 4)
     hdr = struct.pack("<4sIIIII", MAGIC, FORMAT_VERSION, len(pos), len(idx.reshape(-1)),
                       len(edges), len(raw))
-    tmp = path + ".tmp"
+    # 唯一临时名：并发转换同一素材时固定 .tmp 会互相踩踏；Windows 上目标文件
+    # 若正被 eDrawings/旧 worker 占用，os.replace 会 WinError 5，需重试。
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "wb") as f:
         f.write(hdr)
         f.write(raw)
@@ -537,7 +539,20 @@ def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None, qedges=None, coarse
             f.write(np.ascontiguousarray(qedges, dtype="<u4").tobytes())
         if coarse is not None:
             f.write(np.ascontiguousarray(coarse, dtype="<f4").tobytes())
-    os.replace(tmp, path)
+    # 目标若被占用，短暂重试；仍失败则清掉目标再试一次（缓存损坏可直接重建）。
+    last = None
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError as e:
+            last = e
+            if attempt == 2:
+                try: os.remove(path)
+                except OSError: pass
+            time.sleep(0.4 * (attempt + 1))
+    else:
+        raise last
 
 
 def cvm1_version(path):

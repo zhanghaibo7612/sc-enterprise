@@ -224,6 +224,124 @@ MESH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", 
 _MESH_JOBS = {}          # aid -> {"status","tri","msg","ts"}
 _MESH_LOCKS = {}         # out_path -> Lock
 
+# Alias NURBS -> IGES (not STL) for the browser's OCCT WebAssembly importer.
+IGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "iges")
+_IGES_JOBS = {}
+_IGES_LOCKS = {}
+
+
+def _iges_out_path(row):
+    key=(row["object_key"] or str(row["id"])).replace("/","_").replace("\\","_")
+    return os.path.abspath(os.path.join(IGES_DIR,key+".igs"))
+
+
+def _iges_convert_worker(aid, src, out):
+    import alias_iges_bridge as AIG
+    job=_IGES_JOBS.setdefault(aid,{})
+    try:
+        AIG.convert(src,out,timeout=900)
+        job.update(status="ready",msg="曲面 IGES 已就绪",ts=time.time())
+    except Exception as e:
+        job.update(status="failed",msg=str(e),ts=time.time())
+
+
+@app.get("/api/asset-server/asset/{aid}/iges")
+def asset_alias_iges(aid:int, refresh:int=0, u=Depends(auth)):
+    """Return Alias trimmed NURBS surfaces as IGES for client-side OCCT tessellation."""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    ext=os.path.splitext(row["name"] or "")[1].lower() or os.path.splitext(row["object_key"] or "")[1].lower()
+    if ext not in (".wire",".als"):
+        raise HTTPException(400,"仅 Alias WIRE 支持曲面转换")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: raise HTTPException(400,"Alias 曲面导出目前要求本地存储")
+    if not os.path.isfile(src): raise HTTPException(404,"WIRE 源文件不存在")
+    os.makedirs(IGES_DIR,exist_ok=True)
+    out=_iges_out_path(row)
+    if refresh:
+        _IGES_JOBS.pop(aid,None)
+        try: os.remove(out)
+        except OSError: pass
+    if os.path.isfile(out) and os.path.getmtime(out)>=os.path.getmtime(src):
+        return FileResponse(out,media_type="application/octet-stream",filename=os.path.basename(out),headers={"X-CAD-Format":"iges","X-CAD-Source":"alias-nurbs"})
+    job=_IGES_JOBS.get(aid)
+    if job and job.get("status")=="ready" and not os.path.isfile(out): job=None
+    if job and job.get("status")=="failed" and time.time()-job.get("ts",0)>30: job=None
+    if not job:
+        import threading
+        lock=_IGES_LOCKS.setdefault(out,threading.Lock())
+        _IGES_JOBS[aid]={"status":"converting","msg":"Alias 正在导出修剪 NURBS 曲面…","ts":time.time()}
+        def run():
+            with lock: _iges_convert_worker(aid,src,out)
+        threading.Thread(target=run,daemon=True).start()
+        _log(u,"启动 Alias NURBS → IGES",row["name"])
+    elif job.get("status")=="failed":
+        return JSONResponse({"status":"failed","msg":job.get("msg","曲面导出失败")},status_code=503)
+    return JSONResponse({"status":"converting","msg":_IGES_JOBS.get(aid,{}).get("msg","Alias 曲面导出中…")},status_code=202)
+
+
+# Alias's own tessellator + the existing mesh cleaner produce the browser CVM1
+# directly. Unlike the legacy mesh route, this path never creates an STL file.
+ALIAS_CVM_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "alias_meshes")
+_ALIAS_CVM_JOBS = {}
+_ALIAS_CVM_LOCKS = {}
+
+
+def _alias_cvm_convert_worker(aid, src, out, tol):
+    import subprocess
+    import sys
+    bridge=os.path.join(os.path.dirname(os.path.abspath(__file__)), "cad_mesh_bridge.py")
+    try:
+        proc=subprocess.run([sys.executable,bridge,"--worker-alias-cvm",src,out],
+            capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=1200,
+            env=dict(os.environ,ALIAS_WEB_TOL=str(tol)))
+        if proc.returncode!=0 or not os.path.isfile(out) or os.path.getsize(out)<32:
+            detail=(proc.stderr or proc.stdout or "Alias 网格预处理失败")[-1600:]
+            raise RuntimeError(detail)
+        _ALIAS_CVM_JOBS.setdefault(aid,{}).update(status="ready",msg="Alias 网页曲面网格已就绪",ts=time.time())
+    except Exception as e:
+        _ALIAS_CVM_JOBS.setdefault(aid,{}).update(status="failed",msg=str(e),ts=time.time())
+
+
+@app.get("/api/asset-server/asset/{aid}/alias-mesh")
+def asset_alias_cvm(aid:int, refresh:int=0, u=Depends(auth)):
+    """Return cleaned Alias-native tessellation in CVM1; this route never writes STL."""
+    c=C.conn("asset_service"); row=c.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone(); c.close()
+    if not row: raise HTTPException(404,"素材不存在")
+    ext=os.path.splitext(row["name"] or "")[1].lower() or os.path.splitext(row["object_key"] or "")[1].lower()
+    if ext not in (".wire",".als"): raise HTTPException(400,"仅 Alias WIRE 支持原生曲面预览")
+    try: src=storage.get_path(row["object_key"])
+    except RuntimeError: raise HTTPException(400,"Alias 曲面预览目前要求本地存储")
+    if not os.path.isfile(src): raise HTTPException(404,"WIRE 源文件不存在")
+    try: tol=max(0.01,min(1.0,float(os.environ.get("ALIAS_WEB_TOL","0.1"))))
+    except ValueError: tol=0.1
+    os.makedirs(ALIAS_CVM_DIR,exist_ok=True)
+    key=(row["object_key"] or str(aid)).replace("/","_").replace("\\","_")
+    out=os.path.abspath(os.path.join(ALIAS_CVM_DIR,key+".tol%s.cvm"%str(tol).replace(".","_")))
+    if refresh:
+        _ALIAS_CVM_JOBS.pop(aid,None)
+        try: os.remove(out)
+        except OSError: pass
+    headers={"X-CAD-Format":"cvm1","X-CAD-Source":"alias-native","X-Mesh-Tol":str(tol)}
+    import cad_mesh_prep as MP
+    if (os.path.isfile(out) and os.path.getmtime(out)>=os.path.getmtime(src)
+            and MP.cvm1_version(out)==MP.FORMAT_VERSION):
+        return FileResponse(out,media_type="application/octet-stream",filename=os.path.basename(out),headers=headers)
+    job=_ALIAS_CVM_JOBS.get(aid)
+    if job and job.get("status")=="ready" and not os.path.isfile(out): job=None
+    if job and job.get("status")=="failed" and time.time()-job.get("ts",0)>30: job=None
+    if not job:
+        import threading
+        lock=_ALIAS_CVM_LOCKS.setdefault(out,threading.Lock())
+        _ALIAS_CVM_JOBS[aid]={"status":"converting","msg":"Alias 正在以原生细分生成网页网格…","ts":time.time()}
+        def run():
+            with lock: _alias_cvm_convert_worker(aid,src,out,tol)
+        threading.Thread(target=run,daemon=True).start()
+        _log(u,"启动 Alias 原生曲面网页渲染",row["name"])
+    elif job.get("status")=="failed":
+        return JSONResponse({"status":"failed","msg":job.get("msg","Alias 网格预处理失败")},status_code=503)
+    return JSONResponse({"status":"converting","msg":_ALIAS_CVM_JOBS.get(aid,{}).get("msg","Alias 网页曲面网格生成中…")},status_code=202)
+
 
 def _mesh_out_path(row):
     key = (row["object_key"] or "").replace("/", "_").replace("\\", "_")
@@ -285,9 +403,12 @@ def _mesh_response(row, stl_out):
     except Exception as e:
         import cad_mesh_bridge as MB
         n = MB.stl_triangle_count(stl_out)
+        # HTTP header 只能是 latin-1；中文异常（如「拒绝访问」）直接塞进去会让
+        # Starlette 抛 UnicodeEncodeError，把本该退回 STL 的请求变成 500。
+        err = str(e)[:120].encode("ascii", "replace").decode("ascii")
         return FileResponse(stl_out, media_type="model/stl",
                             headers={"X-Mesh-Format": "stl", "X-Mesh-Cache": "hit",
-                                     "X-Triangles": str(n), "X-Prep-Error": str(e)[:120], **hdr})
+                                     "X-Triangles": str(n), "X-Prep-Error": err, **hdr})
 def _mesh_convert_worker(aid, src, out):
     """后台线程：子进程执行 eDrawings -> STL，完成后更新任务状态。"""
     import cad_mesh_bridge as MB

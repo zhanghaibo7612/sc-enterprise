@@ -2542,7 +2542,16 @@ export default {
             // 默认加载失败：保留代理几何，仅在格式标签提示，避免打断
             this.formatTag=(FORMAT_LABEL[this.ext()]||'专有 CAD')+' · 代理预览';
           } else {
-            this.$message({type:'error',duration:6000,message:e.message||'渲染失败'});
+            const m=e.message||'渲染失败';
+            // eDrawings 在本机崩溃/白屏时，明确告知并给出可行的替代路径，
+            // 而不是让用户对着空白快照或一句“渲染失败”发懵。
+            const edwCrash=/崩溃|0xc0000005|空白|无法启动|超时/i.test(m);
+            this.$message({
+              type:'error', duration:edwCrash?9000:6000,
+              message: edwCrash
+                ? (m+'。可点「真实网格」用已缓存的几何查看；这是本机 eDrawings 环境问题，非模型损坏。')
+                : m
+            });
           }
         })
         .finally(()=>{ this.snapLoading=false });
