@@ -645,6 +645,8 @@ export default {
       }
     }; window.addEventListener('keydown',this._key) },
   beforeDestroy(){ window.removeEventListener('keydown',this._key);
+    if(this._resizeObserver){ this._resizeObserver.disconnect(); this._resizeObserver=null }
+    if(this._resize) window.removeEventListener('resize',this._resize);
     cancelAnimationFrame(this._raf); clearTimeout(this._meshTimer); clearInterval(this._meshSecTimer); clearTimeout(this._aliasSnapTimer); clearTimeout(this._namesTimer); clearTimeout(this._outlineTimer);
     if(this._occtWorker){ this._occtWorker.terminate(); this._occtWorker=null }
     if(this._partsRAF){ cancelAnimationFrame(this._partsRAF); this._partsRAF=0 }
@@ -693,7 +695,7 @@ export default {
       const grid = new THREE.GridHelper(220, 44, 0x6f7480, 0x4e535c); grid.position.y = -8; grid.visible = true; scene.add(grid);
       this._grid = grid;
       const group = new THREE.Group(); scene.add(group); this._group = group;
-      this._camera = camera; this._renderer = renderer; this._scene = scene;
+      this._camera = camera; this._baseCamera = camera; this._renderer = renderer; this._scene = scene;
       // 相机轨道：默认标准等轴测视图（同时看到 TOP / FRONT / RIGHT 三面）
       this._sph = new THREE.Spherical(95, 0.9553, Math.PI/4);
       this._target = new THREE.Vector3(0,0,0);
@@ -703,12 +705,30 @@ export default {
       // 工作窗单视口初始状态（切多视口时由 setWorkbenchLayout 重建）
       this._wbStates=[{cam:camera, sph:this._sph, target:this._target, angle:'Perspective'}];
       this.bindControls(renderer.domElement, vp, camera);
-      this._resize = ()=>{ const w=vp.clientWidth,h=vp.clientHeight;
-        camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h) };
+      this._resize = ()=>{
+        const w=Math.max(1,vp.clientWidth),h=Math.max(1,vp.clientHeight);
+        renderer.setSize(w,h);
+        // A layout transition does not fire window.resize. Keep every camera's
+        // projection in sync with the pane it renders in.
+        const rects=this.workbenchLayout==='single'?[[0,0,1,1]]:this.wbRects();
+        (this._wbStates||[]).forEach((st,i)=>{
+          const r=rects[i]; if(!st||!st.cam||!r) return;
+          const rw=w*r[2], rh=h*r[3];
+          if(rw>0&&rh>0){ st.cam.aspect=rw/rh; st.cam.updateProjectionMatrix() }
+        });
+        if(this.workbenchLayout==='single'&&this._baseCamera){
+          this._baseCamera.aspect=w/h; this._baseCamera.updateProjectionMatrix();
+        }
+      };
       window.addEventListener('resize', this._resize);
+      if(typeof ResizeObserver!=='undefined'){
+        this._resizeObserver=new ResizeObserver(()=>this._resize());
+        this._resizeObserver.observe(vp);
+      }
       const animate = ()=>{ this._raf = requestAnimationFrame(animate);
         // 多工作窗：scissor 分区渲染，每个子窗用自己的相机；单窗走原路径
         if(this.workbenchLayout!=='single' && this._wbStates && this._wbStates.length){
+          this._wbWasMulti=true;
           try{
             const W=renderer.domElement.width/renderer.getPixelRatio();
             const H=renderer.domElement.height/renderer.getPixelRatio();
@@ -735,6 +755,13 @@ export default {
           }catch(e){ console.error('[CadViewer] workbench render failed:',e) }
           if(this.measureMode) this.updateAnno(this._camera, vp);
           return;
+        }
+        // 从工作窗切回单视口后，确保 scissor 关闭且 viewport 覆盖整块 canvas；
+        // 否则可能残留上一次多视口的分区矩形，画面只占一部分、比例失真。
+        if(this._wbWasMulti){
+          renderer.setScissorTest(false);
+          renderer.setViewport(0,0,renderer.domElement.width,renderer.domElement.height);
+          this._wbWasMulti=false;
         }
         if(this._lightRig&&this._lightRig.head) this._lightRig.head.position.copy(camera.position);
         try{ renderer.render(scene,camera) }
@@ -2273,8 +2300,17 @@ export default {
           segs.push(i);
         }
         let out;
-        if(wireDraft){
-          // 线框模式：把首尾相连的短段串成连续折线，再「整条」抽稀。
+        // v10+ 的 coarse 是后端从 NURBS 参数域均匀采样的原生等参线，本身就是
+        // 连贯长曲线，前端不必再串链/抽稀（否则反而丢掉小曲面的正常走向线）。
+        // v4 及以下的 PCA 栅格线才需要前端补救。
+        const nativeIso=(this._cvmVersion||0)>=9;
+        if(wireDraft && nativeIso){
+          out=[];
+          for(const i of segs){
+            out.push(c[i],c[i+2],-c[i+1], c[i+3],c[i+5],-c[i+4]);
+          }
+        }else if(wireDraft){
+          // 旧 v4：把首尾相连的短段串成连续折线，再「整条」抽稀。
           // 若按单段抽稀会把每条走向线打成孤立短划（看起来碎）。
           const key=(x,y,z)=>Math.round(x)+','+Math.round(y)+','+Math.round(z);
           const ends=segs.map(i=>[key(c[i],c[i+1],c[i+2]),key(c[i+3],c[i+4],c[i+5])]);
@@ -2371,7 +2407,7 @@ export default {
       this._wbStates=[];
       for(let i=0;i<n;i++){
         let cam;
-        if(i===0 && this._camera){ cam=this._camera }
+        if(i===0 && this._baseCamera){ cam=this._baseCamera }
         else{
           cam=new THREE.PerspectiveCamera(32,W/H,0.1,4000);
         }
@@ -2383,6 +2419,15 @@ export default {
       }
       // 活动窗 = 0，把它的状态设为全局，供交互与 ViewCube 复用
       this._activateView(0);
+      const rects=this.wbRects();
+      this._wbStates.forEach((st,i)=>{
+        const r=rects[i]; if(!r||!r[2]||!r[3]) return;
+        st.cam.aspect=(W*r[2])/(H*r[3]); st.cam.updateProjectionMatrix();
+      });
+      // 布局切换改的是 canvas 内的分区，视口容器本身尺寸会在 Vue 渲染后才稳定。
+      // 立刻读 clientHeight 可能拿到切换前的半窗高度，导致单窗口恢复后 aspect
+      // 仍是半窗比例（模型被压扁）。下一帧强制重算一次。
+      this.$nextTick(()=>requestAnimationFrame(()=>{ if(this._resize) this._resize() }));
     },
     _activateView(i){
       if(!this._wbStates||!this._wbStates[i]) return;
@@ -2709,6 +2754,7 @@ export default {
         off+=nE*4;
         // v2：每个三角面属于哪个 CAD 曲面（Alias 曲面分组 + 平滑合并而来），用于按「面」拾取
         const ver=dv.getUint32(4,true);
+        this._cvmVersion=ver;   // v10+ 的 coarse 是后端原生等参线，前端无需折线抽稀
         const nT=nI/3|0;
         const patch=(ver>=2 && meta.faces && off+nT*4<=buf.byteLength) ? new Uint32Array(buf.slice(off,off+nT*4)) : null;
         if(patch) off+=nT*4;

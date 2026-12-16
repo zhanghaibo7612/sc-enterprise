@@ -38,7 +38,7 @@ import numpy as np
 from cad_parts import read_binary_stl, weld_faces, _find
 
 MAGIC = b"CVM1"
-FORMAT_VERSION = 4       # v4：追加 f4[6*nCoarseSeg] 的稀疏曲面网格（NURBS 等参线近似）
+FORMAT_VERSION = 10      # v10：有理 NURBS 权重与加密 Alias 等参线
 QUAD_COS = 0.985         # ≈10°：三角对跨对角线二面角小于它才配成四边形
 DEFAULT_ANGLE = 34.0     # 二面角超过该值视为硬边（度）
 DEFAULT_STITCH = 0.25    # 相邻曲面片视觉缝合半径（mm）
@@ -225,6 +225,19 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     t0 = time.time()
     _, verts = read_binary_stl(stl_path)
     tris = verts.reshape(-1, 3, 3)
+    fgrp = _read_face_groups(stl_path, len(tris))
+    return build_mesh_from_triangles(tris, face_groups=fgrp, angle_deg=angle_deg,
+                                     decimals=decimals, stitch_tol=stitch_tol,
+                                     verbose=verbose, label=os.path.basename(stl_path), t0=t0)
+
+
+def build_mesh_from_triangles(tris, face_groups=None, angle_deg=DEFAULT_ANGLE, decimals=3,
+                              stitch_tol=DEFAULT_STITCH, verbose=False, label="Alias OBJ", t0=None,
+                              nurbs_lines=None):
+    """Build the viewer CVM1 geometry directly from Alias OBJ triangles, without STL."""
+    if t0 is None:
+        t0 = time.time()
+    tris = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
     ntri = len(tris)
 
     # --- 焊接顶点 ---------------------------------------------------------
@@ -270,7 +283,7 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     parent = np.arange(ntri, dtype=np.int32)
     ea = f1[~hard]
     eb = f2[~hard]
-    fgrp = _read_face_groups(stl_path, ntri)
+    fgrp = face_groups
     if fgrp is not None:
         # 同一曲面的所有三角面连起来：按 group 排序后相邻两两合并
         go = np.argsort(fgrp, kind="stable")
@@ -345,7 +358,11 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
 
     # --- 四边形网格线：三角两两配对还原 NURBS 的规则方形控制网 -------------
     qedges = build_quad_edges(faces, ni, f1, f2, v1, v2, cos, grp, nv2)
-    coarse = build_coarse_grid(pos, faces, patch)
+    # Alias WIRE 可直接导出原始 B-spline 曲面并采样其等参线；普通 STL 仍使用旧的
+    # PCA 网格近似。Alias 有原生线时绝不混入 PCA 生成的断裂假线。
+    coarse = (np.asarray(nurbs_lines, dtype=np.float32).reshape(-1, 3)
+              if nurbs_lines is not None and len(nurbs_lines)
+              else build_coarse_grid(pos, faces, patch))
 
     meta = {
         "version": FORMAT_VERSION, "tris": int(ntri), "verts": int(nv2),
@@ -358,9 +375,146 @@ def build_mesh(stl_path, angle_deg=DEFAULT_ANGLE, decimals=3, stitch_tol=DEFAULT
     }
     if verbose:
         print("prep %s -> %d tris / %d verts / %d edge segs / %d quad segs / %d coarse segs / %d faces in %.2fs"
-              % (os.path.basename(stl_path), ntri, nv2, len(edges) // 2,
+              % (label, ntri, nv2, len(edges) // 2,
                  len(qedges) // 2, len(coarse) // 2, nface, time.time() - t0))
     return meta, new_pos.astype(np.float32), new_nrm, new_idx, edges, patch, qedges, coarse
+
+
+def read_alias_nurbs_isolines(obj_path, lines_per_direction=1, samples=32,
+                              min_extent=0.25, max_segments=2000000):
+    """Read AlToObj ``-c`` B-spline surfaces and sample real U/V isoparametric curves.
+
+    AlToObj's default polygon export loses surface parameterization. Its ``-c`` mode
+    writes OBJ ``cstype/deg/surf/parm`` records with the original control nets and knot
+    vectors; these curves follow Alias surfaces instead of guessing a grid from triangles.
+    """
+    import re
+    verts, surfaces = [], []
+    current = None
+
+    def record_surface(s):
+        if not s or not s.get("control") or not s.get("ku") or not s.get("kv"):
+            return
+        p, q = s.get("degree", (0, 0))
+        nu, nv = len(s["ku"]) - p - 1, len(s["kv"]) - q - 1
+        if p < 1 or q < 1 or nu < p + 1 or nv < q + 1 or len(s["control"]) != nu * nv:
+            return
+        s["degree"] = (p, q); s["shape"] = (nu, nv)
+        surfaces.append(s)
+
+    def continuation(first, rows, index):
+        parts = []
+        raw = first
+        while True:
+            more = raw.rstrip().endswith("\\")
+            parts.append(raw.rstrip().rstrip("\\").strip())
+            if not more or index >= len(rows): break
+            raw = rows[index]
+            index += 1
+        return " ".join(parts), index
+
+    with open(obj_path, "r", encoding="utf-8", errors="ignore") as f:
+        rows = f.readlines()
+    i = 0
+    while i < len(rows):
+        line = rows[i].strip(); i += 1
+        if line.startswith("v "):
+            try:
+                # OBJ 的可选第 4 个分量是齐次权重。Alias 圆弧、轮拱等曲面
+                # 普遍使用非单位权重；丢掉它会让采样线偏离原 NURBS 曲面。
+                values = [float(x) for x in line.split()[1:5]]
+                if len(values) < 4: values.append(1.0)
+                verts.append(values[:4])
+            except (ValueError, IndexError): pass
+        elif line.startswith("deg ") and current is not None:
+            try: current["degree"] = tuple(map(int, line.split()[1:3]))
+            except ValueError: pass
+        elif line.startswith("surf ") and current is not None:
+            raw, i = continuation(line, rows, i)
+            tok = raw.split()
+            try:
+                current["domain"] = tuple(map(float, tok[1:5]))
+                current["control"] = [int(x) - 1 for x in tok[5:]]
+            except ValueError: current["control"] = []
+        elif line.startswith("parm u ") and current is not None:
+            raw, i = continuation(line, rows, i)
+            try: current["ku"] = list(map(float, raw.split()[2:]))
+            except ValueError: current["ku"] = []
+        elif line.startswith("parm v ") and current is not None:
+            raw, i = continuation(line, rows, i)
+            try: current["kv"] = list(map(float, raw.split()[2:]))
+            except ValueError: current["kv"] = []
+        elif line == "cstype bspline":
+            record_surface(current); current = {"degree": (0, 0)}
+        elif line == "end":
+            record_surface(current); current = None
+    record_surface(current)
+    if not surfaces or not verts:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    v = np.asarray(verts, dtype=np.float64)
+    out = []
+
+    def basis(u, knots, degree, count):
+        # Cox–de Boor recurrence, including the right endpoint of a clamped domain.
+        n0 = len(knots) - 1
+        b = np.zeros(n0, dtype=np.float64)
+        if u >= knots[count]: b[count - 1] = 1.0
+        else:
+            for k in range(min(count, n0)):
+                if knots[k] <= u < knots[k + 1]: b[k] = 1.0
+        for d in range(1, degree + 1):
+            nxt = np.zeros(n0 - d, dtype=np.float64)
+            for k in range(len(nxt)):
+                a = knots[k + d] - knots[k]
+                c = knots[k + d + 1] - knots[k + 1]
+                if a: nxt[k] += (u - knots[k]) / a * b[k]
+                if c: nxt[k] += (knots[k + d + 1] - u) / c * b[k + 1]
+            b = nxt
+        return b[:count]
+
+    for s in surfaces:
+        p, q = s["degree"]; nu, nv = s["shape"]
+        ctrl_idx = np.asarray(s["control"], dtype=np.int64)
+        if ctrl_idx.min(initial=0) < 0 or ctrl_idx.max(initial=-1) >= len(v): continue
+        ctrl_h = v[ctrl_idx].reshape((nu, nv, 4))
+        weights = ctrl_h[:, :, 3]
+        ctrl = ctrl_h[:, :, :3]
+        if np.linalg.norm(np.ptp(ctrl.reshape(-1, 3), axis=0)) < min_extent: continue
+        u0, u1, v0, v1 = s["domain"]
+        if not (u1 > u0 and v1 > v0): continue
+        tu, tv = np.asarray(s["ku"]), np.asarray(s["kv"])
+        for axis in (0, 1):
+            fixed_lo, fixed_hi = (u0, u1) if axis == 0 else (v0, v1)
+            varying_lo, varying_hi = (v0, v1) if axis == 0 else (u0, u1)
+            fixed_knots, varying_knots = (tu, tv) if axis == 0 else (tv, tu)
+            fixed_deg, varying_deg = (p, q) if axis == 0 else (q, p)
+            fixed_count, varying_count = (nu, nv) if axis == 0 else (nv, nu)
+            # Sample isoparms at EVENLY SPACED parameter positions, not at the source
+            # knot values. Alias knots cluster heavily near detail areas (wheel arches,
+            # character lines); using them directly stacks short lines in those spots and
+            # leaves the rest of the surface bare — the wireframe looks broken/fragmented.
+            # Even fractions across the whole domain give complete, well-spaced curves
+            # that read like the surface's U/V flow.
+            fixed_vals = [fixed_lo + (fixed_hi - fixed_lo) * k / (lines_per_direction + 1)
+                          for k in range(1, lines_per_direction + 1)]
+            for fixed in fixed_vals:
+                bf = basis(fixed, fixed_knots, fixed_deg, fixed_count)
+                pts = []
+                for t in np.linspace(varying_lo, varying_hi, samples):
+                    bv = basis(float(t), varying_knots, varying_deg, varying_count)
+                    bu, bv2 = (bf, bv) if axis == 0 else (bv, bf)
+                    basis_w = bu[:, None] * bv2[None, :] * weights
+                    denom = basis_w.sum()
+                    point = np.einsum("ij,ijc->c", basis_w, ctrl) / denom if abs(denom) > 1e-14 else np.zeros(3)
+                    pts.append(point)
+                pts = np.asarray(pts)
+                # Three.js LineSegments consumes pairs; split each sampled iso into segments.
+                out.extend(np.stack((pts[:-1], pts[1:]), axis=1).reshape(-1, 3))
+                if len(out) // 2 >= max_segments: break
+            if len(out) // 2 >= max_segments: break
+        if len(out) // 2 >= max_segments: break
+    return np.asarray(out, dtype=np.float32).reshape(-1, 3) if out else np.zeros((0, 3), dtype=np.float32)
 
 
 def write_cvm1(path, meta, pos, nrm, idx, edges, patch=None, qedges=None, coarse=None):
