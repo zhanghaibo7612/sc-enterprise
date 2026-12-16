@@ -473,6 +473,14 @@ def read_alias_nurbs_isolines(obj_path, lines_per_direction=1, samples=32,
             b = nxt
         return b[:count]
 
+    # Adaptive samples: cap total segments by BUDGET, never hard-truncate mid-way.
+    # Hard truncation (old behaviour) left later surfaces with no lines at all and
+    # produced a broken wireframe on big assemblies (e.g. Urus). Each surface gets
+    # 2 directions * lines_per_direction isoparms; divide the budget evenly.
+    n_eff = max(1, len(surfaces))
+    per_line = max(6, int(max_segments / (n_eff * 2 * lines_per_direction)) + 1)
+    adaptive_samples = max(6, min(samples, per_line))
+
     for s in surfaces:
         p, q = s["degree"]; nu, nv = s["shape"]
         ctrl_idx = np.asarray(s["control"], dtype=np.int64)
@@ -501,7 +509,7 @@ def read_alias_nurbs_isolines(obj_path, lines_per_direction=1, samples=32,
             for fixed in fixed_vals:
                 bf = basis(fixed, fixed_knots, fixed_deg, fixed_count)
                 pts = []
-                for t in np.linspace(varying_lo, varying_hi, samples):
+                for t in np.linspace(varying_lo, varying_hi, adaptive_samples):
                     bv = basis(float(t), varying_knots, varying_deg, varying_count)
                     bu, bv2 = (bf, bv) if axis == 0 else (bv, bf)
                     basis_w = bu[:, None] * bv2[None, :] * weights
