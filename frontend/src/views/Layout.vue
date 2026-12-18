@@ -11,12 +11,14 @@
         <el-menu-item index="/assets"><i class="el-icon-folder-opened"></i><span>{{ $t('assets') }}</span></el-menu-item>
         <el-menu-item index="/aigc"><i class="el-icon-magic-stick"></i><span>{{ $t('aigc') }}</span></el-menu-item>
         <el-menu-item index="/compliance"><i class="el-icon-circle-check"></i><span>{{ $t('compliance') }}</span></el-menu-item>
-        <div class="sec">管理</div>
-        <el-menu-item index="/databoard"><i class="el-icon-data-line"></i><span>{{ $t('databoard') }}</span></el-menu-item>
-        <el-menu-item index="/rights"><i class="el-icon-lock"></i><span>{{ $t('rights') }}</span></el-menu-item>
-        <el-menu-item index="/metadata"><i class="el-icon-document"></i><span>{{ $t('metadata') }}</span></el-menu-item>
-        <el-menu-item index="/members"><i class="el-icon-user"></i><span>{{ $t('members') }}</span></el-menu-item>
-        <el-menu-item index="/logs"><i class="el-icon-tickets"></i><span>{{ $t('logs') }}</span></el-menu-item>
+        <template v-if="isAdmin">
+          <div class="sec">管理</div>
+          <el-menu-item index="/databoard"><i class="el-icon-data-line"></i><span>{{ $t('databoard') }}</span></el-menu-item>
+          <el-menu-item index="/rights"><i class="el-icon-lock"></i><span>{{ $t('rights') }}</span></el-menu-item>
+          <el-menu-item index="/metadata"><i class="el-icon-document"></i><span>{{ $t('metadata') }}</span></el-menu-item>
+          <el-menu-item index="/members"><i class="el-icon-user"></i><span>{{ $t('members') }}</span></el-menu-item>
+          <el-menu-item index="/logs"><i class="el-icon-tickets"></i><span>{{ $t('logs') }}</span></el-menu-item>
+        </template>
       </el-menu>
       <div class="side-bottom">
         <div class="storage"><div class="storage-head"><span>存储空间</span><span>32%</span></div><div class="bar"><i></i></div><div class="storage-sub">3.2 GB / 10 GB</div></div>
@@ -46,7 +48,10 @@
 import { mapState } from 'vuex'
 export default {
   name: 'Layout',
-  computed: { ...mapState('user', ['profile']) },
+  computed: {
+    ...mapState('user', ['profile']),
+    isAdmin() { return !!(this.profile && this.profile.role === 'admin') }
+  },
   methods: {
     logout() { this.$store.commit('user/LOGOUT'); this.$router.push('/login') },
     switchLang() {
