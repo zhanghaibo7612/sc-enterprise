@@ -70,7 +70,7 @@ def ai_search(data:dict=Body(...),u=Depends(auth)):
 
 # ============ 汽车高清图外搜（站点清单由管理员后台配置，见 image_search.py） ============
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from image_search import search_auto_hd_images, IMG_UA as _IMG_UA
+from image_search import search_auto_hd_images, list_search_sites, IMG_UA as _IMG_UA
 
 
 def _is_private_host(host):
@@ -84,15 +84,21 @@ def _is_private_host(host):
         return False
 
 
+@app.get("/api/ai/image-search/sites")
+def image_search_sites(u=Depends(auth)):
+    """后台配置的搜索站点清单（搜索框「选择网站」下拉数据）。"""
+    return list_search_sites()
+
+
 @app.get("/api/ai/image-search")
-def image_search(q: str = "", limit: int = 60, u=Depends(auth)):
-    """手动输入关键词 → 在汽车常用网站检索高清图。"""
+def image_search(q: str = "", limit: int = 60, site: str = "", u=Depends(auth)):
+    """手动输入关键词 → 在汽车常用网站检索高清图；site 指定时只搜该站点。"""
     kw = re.sub(r"\s+", " ", (q or "")).strip()
     if not kw: raise HTTPException(400, "请输入搜索关键词")
     if len(kw) > 60: kw = kw[:60]
     limit = max(8, min(int(limit or 60), 120))
-    data = search_auto_hd_images(kw, limit)
-    _log(u, "搜索了汽车高清图", kw)
+    data = search_auto_hd_images(kw, limit, site=site or "")
+    _log(u, "搜索了汽车高清图", (kw + (" @" + site if site else ""))[:60])
     return data
 
 

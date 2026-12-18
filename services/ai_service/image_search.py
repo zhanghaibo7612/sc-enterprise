@@ -217,11 +217,38 @@ _IMG_CACHE = {}
 _IMG_CACHE_LOCK = threading.Lock()
 
 
-def search_auto_hd_images(kw, limit=60):
-    """并发检索 + 按后台配置的站点清单过滤、各站轮流混排；结果按配置缓存。"""
+def list_search_sites():
+    """返回后台配置的站点清单（供搜索框左侧「选择网站」下拉使用）。"""
+    sites, strict, cache_min, sig = _load_sites()
+
+    def _is_alias(dom, name):
+        return name not in (dom, _display_name(dom))
+
+    # 有中文别名的汽车媒体排在前面，其余按域名排序，方便在下拉里快速找到
+    ordered = sorted(sites.items(), key=lambda kv: (0 if _is_alias(kv[0], kv[1]) else 1, kv[1]))
+    return {"sites": [{"id": d, "name": n} for d, n in ordered],
+            "total": len(sites),
+            "hd": {"maxSide": HD_MAX_SIDE, "minSide": HD_MIN_SIDE}}
+
+
+def search_auto_hd_images(kw, limit=60, site=""):
+    """并发检索 + 按后台配置的站点清单过滤、各站轮流混排；结果按配置缓存。
+
+    ``site`` 非空时只返回该站点（需在后台清单内）的结果。
+    """
     now = time.time()
     sites, strict, cache_min, sig = _load_sites()
-    cache_key = kw + "\n" + sig
+    pick = ""
+    if site:
+        s = site.strip().lower()
+        s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s).split("/")[0].split(":")[0].strip("*. ")
+        pick = s if s in sites else (_match_site(s, sites) or "")
+        if not pick:
+            # 指定了不在清单里的站点：直接返回空结果
+            return {"query": kw, "total": 0, "items": [], "sources": [],
+                    "hd": {"maxSide": HD_MAX_SIDE, "minSide": HD_MIN_SIDE},
+                    "sites": len(sites), "strict": strict, "site": s, "siteUnknown": True}
+    cache_key = kw + "\n" + sig + "\n" + pick
     with _IMG_CACHE_LOCK:
         hit = _IMG_CACHE.get(cache_key)
         if hit and cache_min > 0 and now - hit[0] < cache_min * 60:
@@ -246,12 +273,14 @@ def search_auto_hd_images(kw, limit=60):
             p = _to_hd_item(it, sites)
             if not p:
                 continue
+            if pick and p["source"] != pick:
+                continue
             key = p["url"] or p["thumb"]
             if key in seen:
                 continue
             seen.add(key)
             if p["source"] == OTHER_ID:
-                if not strict:
+                if not strict and not pick:
                     others.append(p)
             else:
                 buckets.setdefault(p["source"], []).append(p)
@@ -286,7 +315,8 @@ def search_auto_hd_images(kw, limit=60):
                "sources": [{"id": s, "name": _name(s), "count": total_by_src.get(s, 0)}
                            for s in ordered if total_by_src.get(s, 0) > 0],
                "hd": {"maxSide": HD_MAX_SIDE, "minSide": HD_MIN_SIDE},
-               "sites": len(sites), "strict": strict}
+               "sites": len(sites), "strict": strict,
+               "site": pick, "siteName": sites.get(pick, "") if pick else ""}
     with _IMG_CACHE_LOCK:
         if len(_IMG_CACHE) > 80:
             _IMG_CACHE.clear()
