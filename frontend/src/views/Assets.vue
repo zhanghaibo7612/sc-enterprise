@@ -40,10 +40,6 @@
           <input v-model="search" placeholder="输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰" @keyup.enter="enterSearch"/>
           <button @click="enterSearch"><i class="el-icon-search"></i></button>
         </div>
-        <div class="sh-links">
-          <span @click="$router.push('/aigc')"><i class="el-icon-upload"></i> AIGC</span>
-          <span @click="$router.push('/members')"><i class="el-icon-user"></i> 添加成员</span>
-        </div>
         <div class="sh-src-hint">已接入汽车媒体 · 汽车设计 · 图库 · 车企官网等高清图站点（站点清单可在管理后台「系统参数 → 图片搜索站点」配置）· 仅检索高清图（长边 ≥ 1280px）</div>
       </div>
       <!-- 高级筛选面板 -->
@@ -600,9 +596,6 @@ export default {
 .sh-search input:focus{border-color:#35b57f}
 .sh-search button{width:46px;background:#26a174;border:none;color:#fff;cursor:pointer;border-radius:0 3px 3px 0;font-size:16px}
 .sh-search button:hover{background:#35b57f}
-.sh-links{display:flex;gap:12px}
-.sh-links span{display:inline-flex;align-items:center;gap:5px;background:#f5f6f8;border:1px solid #e0e3e6;color:#5a6168;padding:7px 14px;border-radius:3px;font-size:12px;cursor:pointer}
-.sh-links span:hover{border-color:#35b57f;color:#2b3138}
 .sh-src-hint{font-size:11px;color:#9aa0a8;margin-top:16px;letter-spacing:.2px}
 .tb-ic-btn{cursor:pointer}.tb-ic-btn:hover{color:#35b57f}
 /* 汽车高清图外搜结果 */
