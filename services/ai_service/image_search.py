@@ -8,7 +8,7 @@
 - 站点清单来自配置中心：SEARCH_SITES（每行一个域名，可带展示名）、SEARCH_STRICT
   （是否只保留清单内站点）、SEARCH_CACHE_MINUTES（结果缓存分钟数），后台保存后
   下一次搜索立即生效，无需重启。
-- 清单内的中文汽车媒体会追加「关键词 + 中文站名」的检索词，覆盖更全。
+- 清单内带中文名的站点（如花瓣网）会追加「关键词 + 中文站名」的检索词，覆盖更全。
 """
 import re
 import json
@@ -21,18 +21,14 @@ import httpx
 IMG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 
-# 站点别名：(域名后缀, 展示名)。命中清单时既作展示标签，也用于追加中文检索词。
+# 站点别名：(域名后缀, 展示名)。命中清单时既作展示标签，也用于追加中文检索词；
+# 仅保留当前白名单内、用中文名检索效果明显更好的站点。
 SITE_ALIASES = [
-    ("autohome.com.cn", "汽车之家"), ("che168.com", "汽车之家"),
-    ("yiche.com", "易车"), ("bitauto.com", "易车"),
-    ("dongchedi.com", "懂车帝"),
-    ("pcauto.com.cn", "太平洋汽车"),
-    ("xcar.com.cn", "爱卡汽车"),
-    ("cheshi.com", "网上车市"),
-    ("yoojia.com", "有驾"),
-    ("360che.com", "卡车之家"),
-    ("huaban.com", "花瓣"),
-    ("sohu.com", "搜狐汽车"),
+    ("huaban.com", "花瓣网"),
+    ("699pic.com", "摄图网"),
+    ("puxiang.com", "普象网"),
+    ("zhuatu.com", "抓图网"),
+    ("ixiqi.com", "爱稀奇"),
 ]
 
 # 高清门槛：长边 ≥ 1280px 且 短边 ≥ 720px（≥720p）

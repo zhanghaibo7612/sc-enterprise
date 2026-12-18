@@ -40,7 +40,7 @@
           <input v-model="search" placeholder="输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰" @keyup.enter="enterSearch"/>
           <button @click="enterSearch"><i class="el-icon-search"></i></button>
         </div>
-        <div class="sh-src-hint">已接入汽车媒体 · 汽车设计 · 图库 · 车企官网等高清图站点（站点清单可在管理后台「系统参数 → 图片搜索站点」配置）· 仅检索高清图（长边 ≥ 1280px）</div>
+        <div class="sh-src-hint">已接入专业汽车图库 · 车企官网 · 设计灵感/图片素材平台等高清图站点（站点清单可在管理后台「系统参数 → 图片搜索站点」配置）· 仅检索高清图（长边 ≥ 1280px）</div>
       </div>
       <!-- 高级筛选面板 -->
       <div class="filter-panel">

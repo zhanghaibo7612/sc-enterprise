@@ -2,274 +2,157 @@
 """图片搜索站点默认白名单（管理员可在「系统参数 → 图片搜索站点」里增删改）。
 
 每行一个域名；子域名自动匹配（如 autohome.com.cn 覆盖 club.autohome.com.cn）。
-可在域名后用 " | 展示名" 指定标签，例如：netcarshow.com | NetCarShow。
+可在域名后用 " | 展示名" 指定标签，例如：netcarshow.com | NetCarShow；# 开头为注释。
 """
 
 DEFAULT_SEARCH_SITES = """\
-nissan.com.cn
-sketchfab.com
-connect.facebook.net
-deutz-fahr.com
-www.baidu.com
-cardesignnews.com
-iat-auto.com
-autoblog.com
-carbodydesign.com
-cardesign.ru
-psipunk.com
-diseno-art.com
-simkom.com
-netcarshow.com
-toyfon.com
-greendesigns.com
-behance.net
-dribble.com
-pinterest.com
-instagram.com
-design.cn
-polyhaveb.com
-cooklaw.org
-qultrics.com
-miaozhen.com
-lovocars.com
-transparenttextures.com
-linggan365.com
-color.uisdc.com
-material-ui.com
-caricos.com
-thegnomonworkshop.com
-goodbrush.com
-vyle-art.com
-grivetart.com
-patrickfaulwetter.com
-ruanjia.com
-andreewallin.com
-designspiration.net
-booooooom.com
-uiiiuiii.com
-dezeen.com
-suckerpunchdaily.com
-mocoloco.com
-ixiqi.com
-patent-cn.com
-tuvie.com
-699pic.com
-transmaterial.net
-idsketching.com
-zhuatu.com
-topit.me
-shanghai.bitauto.com
-pcauto.com.cn
-515fa.com
-xcar.com.cn
-auto.sohu.com
-360che.com
-ddc.net.cn
-pixabay.com
-pexels.com
-chejiahao.autohome.com.cn
-officeplus.cn
-colorhunt.co
-auto.pconline.com.cn
-iatsh-auto.com
-youdao.com
-ydstatic.com
-translate.google.cn
-www.rsj.sh.gov.cn
-ftp.iat-auto.com
-datashare.tmec.cn
-mxhichina.com
-iatad.com
-gnway.org
-www.iatad.com
-hr.iat-auto.com
-www.mercedes-benz.com.cn
-www.smart.cn
-www.bmw.com.cn
-www.minichina.com.cn
-www.rolls-roycemotorcars.com.cn
-www.renaultchina.cn
-www.jaguar.com.cn
-www.lotuscars.com.cn
-www.landrover.com.cn
-volvocars.com.cn
-www.seat.com
-www.dongfeng-citroen.com.cn
-www.alfaromeo.cn
-www.astonmartin.com
-www.volkswagengroupchina.com.cn
-www.audi.cn
-www.porsche.com
-www.bentleymotors.com
-www.lamborghini.com
-www.bugatti.com
-www.ferrari.com
-www.mclarencars.cn
-www.koenigsegg.com
-www.pagani-china.com
-www.dodge.com
-www.gmc.com
-www.lincoln.com
-www.chevrolet.com
-www.cadillac.com
-www.buick.com
-www.ford.ca
-www.fiat.com
-www.jeep-official.it
-www.maserati.com
-rivian.com
-www.canoo.com
-www.newev.com
-www.tesla.com
-www.peugeot.co.uk
-www.dsautomobiles.co.uk
-www.vauxhall.co.uk
-www.toyota.com
-www.lexus.com
-www.nissan-global.com
-www.infiniti.com
-www.honda.com
-www.acura.com
-www.mazda.com
-www.mitsubishi.com
-www.kia.cn
-www.hyundai.com.cn
-www.genesis.com.cn
-mall.bydauto.com.cn
-www.tengshiauto.com
-www.yangwangauto.com
-www.geely.com
-www.radar-ev.com
-www.galaxy-geely.com
-www.lynkco.com.cn
-www.zeekrlife.com
-www.polestar.com
-www.geometryauto.com
-www.changan.com.cn
-www.deepal.com.cn
-www.avatr.com
-www.chery.cn
-www.exeedcars.com
-www.jetour.com.cn
-www.icarglobal.com
-www.gwm.com.cn
-www.haval.com.cn
-www.tanksuv.com
-www.jac.com.cn
-www.jmc.com.cn
-hongqi.faw.cn
-benteng.faw.cn
-www.sgmw.com.cn
-www.roewe.com.cn
-www.saicmg.com
-www.risingauto.com
-www.immotors.com
-www.gacmotor.com
-www.aion.com.cn
-www.nio.cn
-www.lixiang.com
-www.xiaopeng.com
-www.hozonauto.com
-www.hycan.com.cn
-www.leapmotor.com
-www.dfmc.com.cn
-voyah.com.cn
-www.m-hero.com
-www.venucia.com
-www.hiphi.com
-www.mi.com
-consumer.huawei.com
-www.apple.com.cn
-lixiang.com
-xiaopeng.com
-landrover.com.cn
-xiaomiev.com
-avatr.com
-deepal.com.cn
-huaban.com
-bmw.com.cn
-sgmw.com.cn
-smart.cn
-minichina.com.cn
-porsche.cn
-lotuscars.com.cn
-bang-olufsen.com
-alcdn.com
-dingxiang-inc.com
-ampmake.com
-openinsatll.io
-googletamanager.com
-go-mplse.net
-cookielaw.org
-fonts.googleapis.com
-fonts.gstatic.com
-doubleclick.net
-crazyegg.com
-googletagmanger.com
-cdn-font.hyperos.mi.com
-mi-img.com
-unpkg.com
-cdn.porsche.com
-zeekrlife.com
-byte-static.com
-sgmwsales.com
-volvocars.com
-qualtrics.com
-msecdn.net
-segmen.com
-ctfasset.net
-teads.tv
-mczbf.com
-lingyue-degital.com
-cdnjs.cloudflare.com
-volccdn.com
-gsp0.baidu.com
-lrdx.config.jaguarlandrover.cn
-flycarhome.com
-yandex.ru
-yandex.net
-yandex.com
-z5h64q92x9.net
-admetrica.ru
-turbopages.org
-yandex.st
-yandex.kz
-yastatic.net
-127.net
-feishu.cn
-sxssmp50l2a.feishu.cn
-miit.gov.cn
-miit-eidc.org.cn
-126.net
-stats.g.doubleclick.net
-cnzz.com
-dcarstatic.com
-byteqoofy.com
-unrealengine.com
-epicgames.com
-digicert.com
-launchdarkly.com
-elastic-cloud.com
-autohome.com.cn
-liblib.art
-aliyuncs.com
-amap.com
-byd.com
-googletagmanager.com
-hdslb.com
-liblib.cloud
-sacnia.com
-volvobuses.com
-manchina.com.cn
-manchina.co
-chromestatus.com
-trello.com
-autowp.ru
-wheelsage.org
-puxiang.com
-github.com
-teams.microsoft.com
-pptist.cn
-generativelanguage.googleapis.com
-mailbox.exp.toyotasystems.jp
+# 专业汽车图库 / 设计 / 博客
+autoblog.com | Autoblog
+carbodydesign.com | Car Body Design
+cardesignnews.com | Car Design News
+cardesign.ru | CarDesign.ru
+netcarshow.com | NetCarShow
+toyfon.com | Toyfon
+caricos.com | Caricos
+autowp.ru | AutoWP
+wheelsage.org | WheelSage
+flycarhome.com | FlyCarHome
+lovocars.com | LovoCars
+deutz-fahr.com | 道依茨法尔
+# 汽车品牌 / 厂商官网
+mercedes-benz.com.cn | 梅赛德斯-奔驰中国
+smart.cn | smart 中国
+bmw.com.cn | 宝马中国
+minichina.com.cn | MINI 中国
+rolls-roycemotorcars.com.cn | 劳斯莱斯中国
+renaultchina.cn | 雷诺中国
+jaguar.com.cn | 捷豹中国
+lotuscars.com.cn | 路特斯中国
+landrover.com.cn | 路虎中国
+volvocars.com.cn | 沃尔沃中国
+seat.com | SEAT
+dongfeng-citroen.com.cn | 东风雪铁龙
+alfaromeo.cn | 阿尔法·罗密欧中国
+astonmartin.com | 阿斯顿·马丁
+volkswagengroupchina.com.cn | 大众汽车集团（中国）
+audi.cn | 奥迪中国
+porsche.com | 保时捷
+porsche.cn | 保时捷中国
+bentleymotors.com | 宾利
+lamborghini.com | 兰博基尼
+bugatti.com | 布加迪
+ferrari.com | 法拉利
+mclarencars.cn | 迈凯伦中国
+koenigsegg.com | 科尼赛克
+pagani-china.com | 帕加尼中国
+dodge.com | 道奇
+gmc.com | GMC
+lincoln.com | 林肯
+chevrolet.com | 雪佛兰
+cadillac.com | 凯迪拉克
+buick.com | 别克
+ford.ca | 福特加拿大
+fiat.com | 菲亚特
+jeep-official.it | Jeep 意大利
+maserati.com | 玛莎拉蒂
+rivian.com | Rivian
+canoo.com | Canoo
+newev.com | 新特汽车
+tesla.com | 特斯拉
+peugeot.co.uk | 标致英国
+dsautomobiles.co.uk | DS 英国
+vauxhall.co.uk | 沃克斯豪尔
+toyota.com | 丰田
+lexus.com | 雷克萨斯
+nissan-global.com | 日产全球
+nissan.com.cn | 日产中国
+infiniti.com | 英菲尼迪
+honda.com | 本田
+acura.com | 讴歌
+mazda.com | 马自达
+mitsubishi.com | 三菱汽车
+kia.cn | 起亚中国
+hyundai.com.cn | 现代中国
+genesis.com.cn | 捷尼赛思中国
+bydauto.com.cn | 比亚迪
+byd.com | 比亚迪
+tengshiauto.com | 腾势
+yangwangauto.com | 仰望
+geely.com | 吉利汽车
+radar-ev.com | 雷达
+galaxy-geely.com | 吉利银河
+lynkco.com.cn | 领克
+zeekrlife.com | 极氪
+polestar.com | 极星
+geometryauto.com | 几何汽车
+changan.com.cn | 长安汽车
+deepal.com.cn | 深蓝汽车
+avatr.com | 阿维塔
+chery.cn | 奇瑞
+exeedcars.com | 星途
+jetour.com.cn | 捷途
+icarglobal.com | iCAR
+gwm.com.cn | 长城汽车
+haval.com.cn | 哈弗
+tanksuv.com | 坦克
+jac.com.cn | 江淮汽车
+jmc.com.cn | 江铃汽车
+hongqi.faw.cn | 红旗
+benteng.faw.cn | 奔腾
+sgmw.com.cn | 上汽通用五菱
+roewe.com.cn | 荣威
+saicmg.com | 名爵
+risingauto.com | 飞凡汽车
+immotors.com | 智己汽车
+gacmotor.com | 广汽传祺
+aion.com.cn | 埃安
+nio.cn | 蔚来
+lixiang.com | 理想汽车
+xiaopeng.com | 小鹏汽车
+hozonauto.com | 哪吒汽车
+hycan.com.cn | 合创汽车
+leapmotor.com | 零跑汽车
+dfmc.com.cn | 东风汽车
+voyah.com.cn | 岚图汽车
+m-hero.com | 猛士
+venucia.com | 启辰
+hiphi.com | 高合
+xiaomiev.com | 小米汽车
+volvobuses.com | 沃尔沃客车
+manchina.com.cn | 曼恩中国
+manchina.co | 曼恩卡车
+# 通用设计灵感 / 图片素材平台
+behance.net | Behance
+dribble.com | Dribbble
+pinterest.com | Pinterest
+instagram.com | Instagram
+sketchfab.com | Sketchfab
+design.cn | 设计在线
+designspiration.net | Designspiration
+huaban.com | 花瓣网
+pixabay.com | Pixabay
+699pic.com | 摄图网
+uiiiuiii.com | UI It
+colorhunt.co | Color Hunt
+color.uisdc.com | 优设配色
+linggan365.com | 灵感365
+idsketching.com | ID Sketching
+diseno-art.com | Diseno Art
+greendesigns.com | Green Designs
+transparenttextures.com | Transparent Textures
+dezeen.com | Dezeen
+booooooom.com | BOOOOOOOM
+mocoloco.com | MocoLoco
+ixiqi.com | 爱稀奇
+thegnomonworkshop.com | The Gnomon Workshop
+goodbrush.com | Goodbrush
+vyle-art.com | Vyle Art
+grivetart.com | Grivetart
+patrickfaulwetter.com | Patrick Faulwetter
+andreewallin.com | Andree Wallin
+zhuatu.com | 抓图网
+topit.me | Topit
+puxiang.com | 普象网
+liblib.art | LiblibAI
+liblib.cloud | LiblibAI 云
 """
