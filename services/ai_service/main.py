@@ -71,6 +71,7 @@ def ai_search(data:dict=Body(...),u=Depends(auth)):
 # ============ 汽车高清图外搜（站点清单由管理员后台配置，见 image_search.py） ============
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from image_search import search_auto_hd_images, list_search_sites, IMG_UA as _IMG_UA
+from agent_search import agent_hd_search
 
 
 def _is_private_host(host):
@@ -100,6 +101,22 @@ def image_search(q: str = "", limit: int = 60, site: str = "", u=Depends(auth)):
     data = search_auto_hd_images(kw, limit, site=site or "")
     _log(u, "搜索了汽车高清图", (kw + (" @" + site if site else ""))[:60])
     return data
+
+
+@app.post("/api/ai/image-agent")
+def image_agent(data: dict = Body(...), u=Depends(auth)):
+    """Agent 模式：一句自然语言需求 → 自动解析关键词/站点/数量 → 返回高清图与执行步骤。"""
+    goal = re.sub(r"\s+", " ", (data.get("goal") or "")).strip()
+    if not goal: raise HTTPException(400, "请输入需求描述")
+    if len(goal) > 200: goal = goal[:200]
+    site = (data.get("site") or "").strip()
+    try:
+        limit = max(8, min(int(data.get("limit") or 60), 120))
+    except (TypeError, ValueError):
+        limit = 60
+    res = agent_hd_search(goal, limit=limit, site=site)
+    _log(u, "使用 Agent 模式搜索汽车高清图", (res.get("agent", {}).get("keyword") or goal)[:60])
+    return res
 
 
 @app.get("/api/ai/image-proxy")

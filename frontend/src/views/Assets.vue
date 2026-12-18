@@ -37,8 +37,11 @@
               </ul>
             </transition>
           </div>
-          <input v-model="search" placeholder="输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰" @keyup.enter="enterSearch"/>
+          <input v-model="search" :placeholder="agentMode ? '描述需求，如：帮我找 10 张宝马M4 侧面高清图 / 在花瓣网找极氪001 内饰' : '输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰'" @keyup.enter="enterSearch"/>
           <button @click="enterSearch"><i class="el-icon-search"></i></button>
+          <button type="button" class="sh-agent-btn" :class="{on:agentMode}" title="Agent 模式：用一句话描述需求，自动解析关键词、站点与数量" @click="toggleAgentMode">
+            <i class="el-icon-magic-stick"></i><span>Agent 模式</span>
+          </button>
         </div>
         <div class="sh-src-hint">已接入专业汽车图库 · 车企官网 · 设计灵感/图片素材平台等高清图站点（站点清单可在管理后台「系统参数 → 图片搜索站点」配置）· 仅检索高清图（长边 ≥ 1280px）</div>
       </div>
@@ -137,9 +140,21 @@
 
       <!-- 汽车常用网站高清图检索结果 -->
       <div class="ext-wrap" v-if="ext.loading || ext.error || ext.searched">
-        <div v-if="ext.loading" class="ext-box"><i class="el-icon-loading"></i> 正在从{{ ext.siteName || '已配置的图库站点' }}检索「{{ ext.kw }}」高清图…</div>
-        <div v-else-if="ext.error" class="ext-box err">高清图搜索失败：{{ ext.error }}（<a href="javascript:;" @click="runExtSearch">重试</a>）</div>
+        <div v-if="ext.loading" class="ext-box"><i class="el-icon-loading"></i> {{ ext.agent ? 'Agent 正在解析需求并检索高清图…' : ('正在从' + (ext.siteName || '已配置的图库站点') + '检索「' + ext.kw + '」高清图…') }}</div>
+        <div v-else-if="ext.error" class="ext-box err">{{ ext.agent ? 'Agent 搜索失败' : '高清图搜索失败' }}：{{ ext.error }}（<a href="javascript:;" @click="ext.agent ? runAgentSearch() : runExtSearch()">重试</a>）</div>
         <template v-else>
+          <div v-if="ext.agent" class="agent-card">
+            <div class="agent-head">
+              <span class="agent-tag"><i class="el-icon-magic-stick"></i> Agent 模式</span>
+              <span class="agent-goal" :title="ext.agent.goal">需求：「{{ ext.agent.goal }}」</span>
+              <span class="agent-sum">{{ ext.agent.summary }}</span>
+            </div>
+            <div class="agent-steps">
+              <div class="agent-step" v-for="(st, i) in ext.agent.steps" :key="i">
+                <span class="agent-no">{{ i + 1 }}</span><b>{{ st.label }}</b><span class="agent-detail">{{ st.detail }}</span>
+              </div>
+            </div>
+          </div>
           <div class="ext-head">
             <div class="ext-title">{{ ext.siteName ? ext.siteName + ' · ' : '汽车图库 · ' }}高清参考图<span class="ext-sub">「{{ ext.kw }}」{{ extFiltered.length }} 张 · 仅显示长边≥1280px 高清图<template v-if="ext.sites"> · {{ ext.siteName ? '指定站点' : '已配置 ' + ext.sites + ' 个站点' }}<template v-if="ext.strict">（严格仅清单内）</template></template></span></div>
             <div class="ext-srcs">
@@ -287,8 +302,8 @@ export default {
     shapeOptions:['横图','竖图','方图','水平全景','垂直全景','其他'],
     extOptions:['PNG','JPG','SVG','MP4','WAV','STL','OBJ','GLB','WIRE','CATPART','PDF','TXT'],
     // 汽车常用网站高清图搜索
-    ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false,site:'',siteName:''},
-    extSource:'', siteList:[], extSite:'', siteOpen:false,
+    ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false,site:'',siteName:'',agent:null},
+    extSource:'', siteList:[], extSite:'', siteOpen:false, agentMode:false, agentReq:0,
     extPreview:{show:false,item:null,src:'',tried:false}
   } },
   computed: {
@@ -394,9 +409,35 @@ export default {
     applyFilters(){ this.dropdown=null; this.chip=''; this.searchHome=false },
     enterSearch(){
       const kw=this.search.trim();
-      if(!kw) return this.$message.warning('请输入搜索关键词');
+      if(!kw) return this.$message.warning(this.agentMode ? '请描述你的需求，如：帮我找 10 张宝马M4 侧面高清图' : '请输入搜索关键词');
       this.searchHome=false; this.search=kw;
-      this.runExtSearch();
+      if(this.agentMode) this.runAgentSearch(); else this.runExtSearch();
+    },
+    toggleAgentMode(){
+      this.agentMode=!this.agentMode;
+      if(this.agentMode) this.$message({message:'Agent 模式已开启：用一句话描述需求，自动解析关键词、站点与数量', type:'success', duration:2200});
+    },
+    runAgentSearch(){
+      const goal=(this.search||'').trim();
+      if(!goal) return this.$message.warning('请描述你的需求，如：帮我找 10 张宝马M4 侧面高清图');
+      if(this.ext.loading) return;
+      this.searchHome=false; this.siteOpen=false; this.extSource='';
+      const site=this.extSite||'';
+      const seq=++this.agentReq;
+      this.ext={loading:true,error:'',kw:goal,items:[],sources:[],searched:false,sites:0,strict:false,site,siteName:'',agent:{goal,steps:[],summary:'正在解析需求…'}};
+      const body={goal,limit:60}; if(site) body.site=site;
+      api.post('/ai/image-agent',body).then(r=>{
+        if(this.agentReq!==seq) return;
+        const a=r.agent||{};
+        this.ext.items=r.items||[]; this.ext.sources=r.sources||[]; this.ext.searched=true;
+        this.ext.sites=r.sites||0; this.ext.strict=!!r.strict;
+        this.ext.site=r.site||a.site||site; this.ext.siteName=r.siteName||a.siteName||'';
+        this.ext.kw=a.keyword||goal; this.ext.agent=a;
+        if(a.site) this.extSite=a.site;
+      }).catch(e=>{
+        if(this.agentReq!==seq) return;
+        this.ext.error=(e&&e.message)||'请求失败'; this.ext.searched=true;
+      }).finally(()=>{ if(this.agentReq===seq) this.ext.loading=false; });
     },
     /* ---- 汽车常用网站高清图检索 ---- */
     loadSiteList(){
@@ -412,9 +453,10 @@ export default {
       if(this.ext.loading) return;
       this.searchHome=false;
       this.extSource='';
+      this.agentReq++;
       const site=this.extSite||'';
       const siteName=site?((this.siteList.find(s=>s.id===site)||{}).name||site):'';
-      this.ext={loading:true,error:'',kw,items:[],sources:[],searched:false,sites:0,strict:false,site,siteName};
+      this.ext={loading:true,error:'',kw,items:[],sources:[],searched:false,sites:0,strict:false,site,siteName,agent:null};
       const params={q:kw,limit:60}; if(site) params.site=site;
       api.get('/ai/image-search',{params}).then(r=>{
         if(this.ext.kw!==kw) return;
@@ -427,7 +469,8 @@ export default {
       }).finally(()=>{ if(this.ext.kw===kw) this.ext.loading=false; });
     },
     resetExt(){
-      this.ext={loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false,site:'',siteName:''};
+      this.agentReq++;
+      this.ext={loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false,site:'',siteName:'',agent:null};
       this.extSource='';
     },
     proxyUrl(u, ref, dlName){
@@ -578,7 +621,7 @@ export default {
 .sh-mark i:nth-child(3){height:28px;background:#f0b429}
 .sh-mark i:nth-child(4){height:16px;background:#e05a5a}
 .sh-name{font-size:17px;font-weight:800;line-height:1.05;letter-spacing:.5px;color:#2b3138}
-.sh-search{display:flex;width:580px;max-width:94%;height:40px;margin-bottom:22px}
+.sh-search{display:flex;width:700px;max-width:94%;height:40px;margin-bottom:22px}
 .sh-site{position:relative;width:132px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:6px;border:1px solid #d8dce0;border-right:none;border-radius:3px 0 0 3px;background:#fff;color:#2b3138;font-size:14px;padding:0 12px 0 14px;cursor:pointer;user-select:none;z-index:20}
 .sh-site:hover,.sh-site.open{border-color:#35b57f}
 .sh-site.open{border-bottom-color:#fff}
@@ -596,7 +639,22 @@ export default {
 .sh-search input:focus{border-color:#35b57f}
 .sh-search button{width:46px;background:#26a174;border:none;color:#fff;cursor:pointer;border-radius:0 3px 3px 0;font-size:16px}
 .sh-search button:hover{background:#35b57f}
+.sh-search .sh-agent-btn{width:auto;flex-shrink:0;margin-left:8px;display:inline-flex;align-items:center;gap:5px;padding:0 14px;background:#fff;border:1px solid #35b57f;border-radius:3px;color:#1f9a6d;font-size:13px;font-weight:600;white-space:nowrap;transition:all .15s}
+.sh-search .sh-agent-btn i{font-size:14px}
+.sh-search .sh-agent-btn:hover{background:#f0faf6}
+.sh-search .sh-agent-btn.on{background:#26a174;border-color:#26a174;color:#fff;box-shadow:0 2px 10px rgba(38,161,116,.28)}
 .sh-src-hint{font-size:11px;color:#9aa0a8;margin-top:16px;letter-spacing:.2px}
+/* Agent 模式执行过程卡片 */
+.agent-card{border:1px solid #cfeadd;background:#f6fcf9;border-radius:4px;padding:9px 12px;margin-bottom:10px}
+.agent-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px}
+.agent-tag{display:inline-flex;align-items:center;gap:4px;background:#26a174;color:#fff;font-size:11px;font-weight:600;padding:2px 8px;border-radius:2px;flex-shrink:0}
+.agent-goal{color:#3a4048;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-sum{margin-left:auto;color:#1f9a6d;font-weight:600}
+.agent-steps{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px;padding-top:7px;border-top:1px dashed #d5ebe1}
+.agent-step{display:flex;align-items:center;gap:5px;font-size:11px;color:#5a6168}
+.agent-no{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:#dff3ea;color:#1f9a6d;font-size:10px;font-weight:700;flex-shrink:0}
+.agent-step b{color:#2b2f33;font-weight:600;white-space:nowrap}
+.agent-detail{color:#7a828c}
 .tb-ic-btn{cursor:pointer}.tb-ic-btn:hover{color:#35b57f}
 /* 汽车高清图外搜结果 */
 .ext-wrap{border:1px solid #e8eaee;border-radius:4px;background:#fff;margin-bottom:14px;padding:10px 12px 12px}
