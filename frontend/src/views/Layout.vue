@@ -7,7 +7,7 @@
       </div>
       <el-menu :default-active="$route.path" router background-color="#1b1d28" text-color="#a9adbd" active-text-color="#5ac2f0" class="nav-menu">
         <div class="sec">工作空间</div>
-        <el-menu-item index="/dashboard"><i class="el-icon-s-grid"></i><span>{{ $t('dashboard') }}</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="/dashboard"><i class="el-icon-s-grid"></i><span>{{ $t('dashboard') }}</span></el-menu-item>
         <el-menu-item index="/assets"><i class="el-icon-folder-opened"></i><span>{{ $t('assets') }}</span></el-menu-item>
         <el-menu-item index="/aigc"><i class="el-icon-magic-stick"></i><span>{{ $t('aigc') }}</span></el-menu-item>
         <el-menu-item index="/compliance"><i class="el-icon-circle-check"></i><span>{{ $t('compliance') }}</span></el-menu-item>

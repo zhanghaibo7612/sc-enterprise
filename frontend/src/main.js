@@ -38,13 +38,16 @@ router.beforeEach((to, from, next) => {
   if (isAdminArea) {
     // 管理后台：必须是 admin 角色
     if (role() !== 'admin') {
-      return next('/dashboard')
+      return next('/assets')
     }
     return next()
   }
 
-  // 普通用户界面：/login 已登录则跳工作台
-  if (to.path === '/login') return next('/dashboard')
+  // 工作台仅管理员可见：普通用户一律落到素材库
+  if (to.path === '/dashboard' && role() !== 'admin') return next('/assets')
+
+  // 普通用户界面：/login 已登录则跳各自首页（管理员→工作台，其他→素材库）
+  if (to.path === '/login') return next(role() === 'admin' ? '/dashboard' : '/assets')
   next()
 })
 router.afterEach(() => NProgress.done())

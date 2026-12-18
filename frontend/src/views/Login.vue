@@ -72,7 +72,8 @@ export default {
       this.loading = true
       try {
         await this.login({ username: this.username, password: this.password })
-        this.$router.push('/dashboard')
+        const role = (this.$store.state.user.profile || {}).role
+        this.$router.push(role === 'admin' ? '/dashboard' : '/assets')
       } catch (e) { this.$message.error(e.message) } finally { this.loading = false }
     }
   }
