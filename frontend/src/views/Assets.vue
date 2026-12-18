@@ -4,14 +4,14 @@
     <aside class="left-rail">
       <div class="ws-tabs"><span class="active">团队工作区</span><span>个人工作区</span></div>
       <div class="rail-head"><span class="rail-label">排序</span><b class="new-btn" @click="newFolder">＋ 新建</b></div>
-      <div class="rail-item" :class="{on:searchHome}" @click="currentFolder=null;search='';searchHome=true">
+      <div class="rail-item" :class="{on:searchHome}" @click="currentFolder=null;search='';searchHome=true;resetExt()">
         <i class="el-icon-collection"></i> Collections
       </div>
-      <div class="rail-item active-folder" :class="{on:currentFolder===null}" @click="currentFolder=null;searchHome=false">
+      <div class="rail-item active-folder" :class="{on:currentFolder===null}" @click="currentFolder=null;searchHome=false;resetExt()">
         <i class="el-icon-monitor"></i> 云渲染现场
       </div>
       <div class="rail-label" style="margin:12px 0 4px">文件夹</div>
-      <div class="rail-item folder" v-for="f in folders" :key="f.id" :class="{on:currentFolder===f.id}" @click="currentFolder=f.id;searchHome=false">
+      <div class="rail-item folder" v-for="f in folders" :key="f.id" :class="{on:currentFolder===f.id}" @click="currentFolder=f.id;searchHome=false;resetExt()">
         <i class="el-icon-folder-opened" :style="{color:'#'+((f.color||'6366F1').replace('#',''))}"></i>
         <span class="fname">{{ f.name }}</span><em>{{ assets.filter(a=>a.folder_id===f.id).length }}</em>
       </div>
@@ -27,13 +27,14 @@
           <span class="sh-name">SHARE<br/>CREATORS</span>
         </div>
         <div class="sh-search">
-          <input v-model="search" placeholder="搜索" @keyup.enter="enterSearch"/>
+          <input v-model="search" placeholder="输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰" @keyup.enter="enterSearch"/>
           <button @click="enterSearch"><i class="el-icon-search"></i></button>
         </div>
         <div class="sh-links">
           <span @click="$router.push('/aigc')"><i class="el-icon-upload"></i> AIGC</span>
           <span @click="$router.push('/members')"><i class="el-icon-user"></i> 添加成员</span>
         </div>
+        <div class="sh-src-hint">已接入汽车图库 · 仅检索高清图（长边 ≥ 1280px）：汽车之家 · 易车 · 懂车帝 · 太平洋汽车 · 爱卡汽车 · 网上车市 · 有驾</div>
       </div>
       <!-- 高级筛选面板 -->
       <div class="filter-panel">
@@ -118,8 +119,8 @@
       <template v-if="!searchHome">
       <div class="cr-toolbar">
         <div class="tb-left">
-          <i class="el-icon-search tb-ic"></i>
-          <input class="cr-search" v-model="search" placeholder="搜索当前视域" />
+          <i class="el-icon-search tb-ic tb-ic-btn" title="搜索汽车高清图" @click="runExtSearch"></i>
+          <input class="cr-search" v-model="search" placeholder="输入关键词搜索汽车高清图，回车搜索" @keyup.enter="runExtSearch" />
         </div>
         <div class="tb-right">
           <el-upload :action="uploadUrl" :headers="uploadHeaders" name="files" multiple :show-file-list="false" :on-success="onUploaded" :on-error="onUploadError">
@@ -127,6 +128,33 @@
           </el-upload>
         </div>
       </div>
+
+      <!-- 汽车常用网站高清图检索结果 -->
+      <div class="ext-wrap" v-if="ext.loading || ext.error || ext.searched">
+        <div v-if="ext.loading" class="ext-box"><i class="el-icon-loading"></i> 正在从汽车之家 / 易车 / 懂车帝 / 太平洋汽车 / 爱卡汽车 / 网上车市 检索「{{ ext.kw }}」高清图…</div>
+        <div v-else-if="ext.error" class="ext-box err">高清图搜索失败：{{ ext.error }}（<a href="javascript:;" @click="runExtSearch">重试</a>）</div>
+        <template v-else>
+          <div class="ext-head">
+            <div class="ext-title">汽车图库 · 高清参考图<span class="ext-sub">「{{ ext.kw }}」{{ extFiltered.length }} 张 · 仅显示长边≥1280px 高清图</span></div>
+            <div class="ext-srcs">
+              <span class="ext-src" :class="{on:!extSource}" @click="extSource=''">全部 {{ ext.items.length }}</span>
+              <span class="ext-src" v-for="s in ext.sources" :key="s.id" :class="{on:extSource===s.id}" @click="extSource=s.id">{{ s.name }} {{ s.count }}</span>
+            </div>
+          </div>
+          <div v-if="!ext.items.length" class="ext-box">汽车图库未找到「{{ ext.kw }}」的高清图，换个关键词试试（如：宝马X5 外观 / 保时捷911 内饰）</div>
+          <div v-else class="ext-grid">
+            <div class="ext-card" v-for="im in extFiltered" :key="im.id" @click="openExt(im)">
+              <div class="ext-thumb">
+                <img :src="im.thumb" referrerpolicy="no-referrer" loading="lazy" :alt="im.title"/>
+                <span class="ext-badge">{{ im.sourceName }}</span>
+                <span class="ext-res">{{ im.width }}×{{ im.height }}</span>
+              </div>
+              <div class="ext-name" :title="im.title">{{ im.title || '（无标题）' }}</div>
+            </div>
+          </div>
+        </template>
+      </div>
+
       <div class="sub-row">
         <label><input type="checkbox" checked disabled> 子文件夹</label>
         <label><input type="checkbox" checked disabled> 显示子文件夹内容</label>
@@ -186,6 +214,30 @@
     <!-- 非工程文件：按类型预览（图片/视频/音频/文档） -->
     <media-viewer v-if="mediaAsset" :asset="mediaAsset" :file-url="fileUrl" @close="mediaAsset=null"/>
 
+    <!-- 汽车高清图预览弹窗 -->
+    <el-dialog :visible.sync="extPreview.show" width="920px" top="6vh" custom-class="ext-dialog" @close="extPreview.show=false">
+      <div slot="title" class="ext-dlg-head">
+        <span class="ext-dlg-badge">{{ extPreview.item && extPreview.item.sourceName }}</span>
+        <span class="ext-dlg-title">{{ extPreview.item && extPreview.item.title }}</span>
+      </div>
+      <div v-if="extPreview.item" class="ext-dlg-body">
+        <div class="ext-dlg-img">
+          <img :src="extPreview.src" referrerpolicy="no-referrer" @error="extPreviewError"/>
+        </div>
+        <div class="ext-dlg-meta">
+          <div class="m-row"><span>来源站点</span><b>{{ extPreview.item.sourceName }}（{{ extPreview.item.host }}）</b></div>
+          <div class="m-row"><span>图片分辨率</span><b class="m-hd">{{ extPreview.item.width }} × {{ extPreview.item.height }} · 高清</b></div>
+          <div class="m-row"><span>原图地址</span><b class="m-url" :title="extPreview.item.url">{{ extPreview.item.url }}</b></div>
+          <div class="m-row"><span>来源页面</span><b class="m-url" :title="extPreview.item.page">{{ extPreview.item.page || '—' }}</b></div>
+          <div class="m-actions">
+            <a v-if="extPreview.item.page" class="green-btn sm" :href="extPreview.item.page" target="_blank" rel="noopener">打开来源页面</a>
+            <button class="green-btn sm" @click="downloadExt(extPreview.item)"><i class="el-icon-download"></i> 下载高清原图</button>
+          </div>
+          <div class="m-tip">原图由来源站点提供，已通过本地代理规避防盗链；若原图失效会自动回退到缓存大图。</div>
+        </div>
+      </div>
+    </el-dialog>
+
     <!-- 右键菜单 -->
     <div v-if="ctx.show" class="ctx-menu" :style="{left:ctx.x+'px',top:ctx.y+'px'}" @click.stop>
       <div class="ctx-item" @click="ctxDownload(false)"><i class="el-icon-download"></i> 下载</div>
@@ -210,6 +262,7 @@
 
 <script>
 import { mapState, mapActions } from 'vuex'
+import api from '@/api'
 import CadViewer from '@/components/CadViewer.vue'
 import MediaViewer from '@/components/MediaViewer.vue'
 // 缩略图 URL 的版本号：每次打开页面都变，避免浏览器缓存住旧的占位图
@@ -226,12 +279,17 @@ export default {
     sizeOptions:['<1MB','1MB-10MB','10MB-100MB','100MB-1GB','>1GB'],
     typeOptions:['图片类','办公类','3D类','工业设计','无预览','视频类','音频类','字体类'],
     shapeOptions:['横图','竖图','方图','水平全景','垂直全景','其他'],
-    extOptions:['PNG','JPG','SVG','MP4','WAV','STL','OBJ','GLB','WIRE','CATPART','PDF','TXT']
+    extOptions:['PNG','JPG','SVG','MP4','WAV','STL','OBJ','GLB','WIRE','CATPART','PDF','TXT'],
+    // 汽车常用网站高清图搜索
+    ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false},
+    extSource:'',
+    extPreview:{show:false,item:null,src:'',tried:false}
   } },
   computed: {
     ...mapState('asset', ['assets','folders']),
     allTags(){ const s=new Set(); this.assets.forEach(a=>(a.tags||[]).forEach(t=>s.add(t))); return [...s] },
     allCreators(){ const s=new Set(); this.assets.forEach(a=>{ if(a.uploader) s.add(a.uploader) }); return [...s] },
+    extFiltered(){ return this.extSource ? this.ext.items.filter(i=>i.source===this.extSource) : this.ext.items },
     filtered() {
       const now=new Date();
       const dayDiff=s=>{ const d=new Date(s); if(isNaN(d))return 99999; return (now-d)/86400000 };
@@ -318,7 +376,51 @@ export default {
       return (a.tags||[]).some(t=>['机械','角色','UI','工业'].includes(t))?'CATPART':'WIRE' },
     toggleType(t){ this.typeFilter=this.typeFilter===t?'':t; this.applyFilters() },
     applyFilters(){ this.dropdown=null; this.chip=''; this.searchHome=false },
-    enterSearch(){ if(!this.search.trim()) return this.$message.warning('请输入搜索关键词'); this.searchHome=false },
+    enterSearch(){
+      const kw=this.search.trim();
+      if(!kw) return this.$message.warning('请输入搜索关键词');
+      this.searchHome=false; this.search=kw;
+      this.runExtSearch();
+    },
+    /* ---- 汽车常用网站高清图检索 ---- */
+    runExtSearch(){
+      const kw=(this.search||'').trim();
+      if(!kw) return this.$message.warning('请输入搜索关键词');
+      if(this.ext.loading) return;
+      this.searchHome=false;
+      this.extSource='';
+      this.ext={loading:true,error:'',kw,items:[],sources:[],searched:false};
+      api.get('/ai/image-search',{params:{q:kw,limit:60}}).then(r=>{
+        if(this.ext.kw!==kw) return;
+        this.ext.items=r.items||[]; this.ext.sources=r.sources||[]; this.ext.searched=true;
+      }).catch(e=>{
+        if(this.ext.kw!==kw) return;
+        this.ext.error=(e&&e.message)||'请求失败'; this.ext.searched=true;
+      }).finally(()=>{ if(this.ext.kw===kw) this.ext.loading=false; });
+    },
+    resetExt(){
+      this.ext={loading:false,error:'',kw:'',items:[],sources:[],searched:false};
+      this.extSource='';
+    },
+    proxyUrl(u, ref, dlName){
+      const p=['url='+encodeURIComponent(u||'')];
+      if(ref) p.push('ref='+encodeURIComponent(ref));
+      if(dlName){ p.push('dl=1'); p.push('name='+encodeURIComponent(dlName)); }
+      p.push('token='+encodeURIComponent(localStorage.getItem('orange_token')||''));
+      return '/api/ai/image-proxy?'+p.join('&');
+    },
+    openExt(im){ this.extPreview={show:true,item:im,src:this.proxyUrl(im.url,im.page),tried:false}; },
+    extPreviewError(){
+      const p=this.extPreview; if(!p.item) return;
+      if(!p.tried && p.item.mid && p.item.mid!==p.item.url){
+        p.tried=true; p.src=this.proxyUrl(p.item.mid,p.item.page);
+      }
+    },
+    downloadExt(im){
+      if(!im) return;
+      const fn=(im.title||('car_hd_'+im.id)).replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.jpg';
+      window.location.href=this.proxyUrl(im.url,im.page,fn);
+    },
     typeCats(a,ext){
       const c=[];
       if(a.file_type==='image') c.push('图片类');
@@ -342,6 +444,7 @@ export default {
       this.wMin='';this.wMax='';this.hMin='';this.hMax='';this.colorFilter='#ffffff';
       this.dim={folder:false,aiImage:false,aiVideo:false,aiAudio:false,aiModel:false};
       this.dropdown=null;
+      this.resetExt();
     },
     fmtSize(b){ if(!b)return '0 KB'; if(b<1024)return '1 KB'; if(b<1048576)return (b/1024).toFixed(0)+' KB'; if(b<1073741824)return (b/1048576).toFixed(1)+' MB'; return (b/1073741824).toFixed(2)+' GB' },
     onUploaded(r){ this.$message.success(`上传 ${r.count} 个素材（${r.backend}）`); this.loadAssets() },
@@ -456,6 +559,43 @@ export default {
 .sh-links{display:flex;gap:12px}
 .sh-links span{display:inline-flex;align-items:center;gap:5px;background:#f5f6f8;border:1px solid #e0e3e6;color:#5a6168;padding:7px 14px;border-radius:3px;font-size:12px;cursor:pointer}
 .sh-links span:hover{border-color:#35b57f;color:#2b3138}
+.sh-src-hint{font-size:11px;color:#9aa0a8;margin-top:16px;letter-spacing:.2px}
+.tb-ic-btn{cursor:pointer}.tb-ic-btn:hover{color:#35b57f}
+/* 汽车高清图外搜结果 */
+.ext-wrap{border:1px solid #e8eaee;border-radius:4px;background:#fff;margin-bottom:14px;padding:10px 12px 12px}
+.ext-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px}
+.ext-title{font-size:13px;font-weight:700;color:#2b2f33}
+.ext-sub{font-size:11px;font-weight:400;color:#8a9098;margin-left:8px}
+.ext-srcs{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.ext-src{font-size:11px;padding:3px 9px;border:1px solid #dfe3e7;border-radius:12px;color:#5a6168;cursor:pointer;background:#fff;white-space:nowrap}
+.ext-src:hover{border-color:#35b57f;color:#35b57f}
+.ext-src.on{background:#35b57f;border-color:#35b57f;color:#fff}
+.ext-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:12px 10px}
+.ext-card{cursor:pointer;min-width:0}
+.ext-thumb{position:relative;height:118px;background:#f2f3f5;border:1px solid #eceef1;border-radius:2px;overflow:hidden}
+.ext-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.ext-card:hover .ext-thumb{border-color:#35b57f;box-shadow:0 2px 10px rgba(53,181,127,.22)}
+.ext-badge{position:absolute;top:5px;left:5px;background:rgba(26,30,38,.72);color:#fff;font-size:10px;padding:1px 6px;border-radius:2px}
+.ext-res{position:absolute;right:5px;bottom:5px;background:rgba(38,161,116,.9);color:#fff;font-size:10px;padding:1px 5px;border-radius:2px}
+.ext-name{font-size:11px;color:#4a5058;margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ext-box{padding:26px 0;text-align:center;color:#8a9098;font-size:12px;border:1px dashed #e0e3e7;border-radius:4px}
+.ext-box.err{color:#c45656}
+.ext-box a{color:#35b57f}
+/* 高清图预览弹窗 */
+.ext-dlg-head{display:flex;align-items:center;gap:8px;min-width:0;padding-right:24px}
+.ext-dlg-badge{background:#35b57f;color:#fff;font-size:11px;padding:2px 8px;border-radius:2px;flex-shrink:0}
+.ext-dlg-title{font-size:13px;font-weight:600;color:#2b2f33;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ext-dlg-body{display:flex;gap:16px}
+.ext-dlg-img{flex:1;min-width:0;background:#f5f6f8;border:1px solid #eceef1;border-radius:3px;display:flex;align-items:center;justify-content:center;height:460px;overflow:hidden}
+.ext-dlg-img img{max-width:100%;max-height:100%;object-fit:contain;display:block}
+.ext-dlg-meta{width:250px;flex-shrink:0;font-size:12px}
+.m-row{display:flex;flex-direction:column;gap:3px;padding:7px 0;border-bottom:1px solid #f0f1f3;color:#8a9098}
+.m-row b{color:#2b2f33;font-weight:600;word-break:break-all;font-size:11.5px}
+.m-row b.m-hd{color:#2e9d6e}
+.m-row b.m-url{font-weight:400;color:#5a6168;font-size:10.5px;max-height:54px;overflow:hidden}
+.m-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.m-actions a.green-btn{text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+.m-tip{margin-top:10px;font-size:10.5px;color:#a8aeb6;line-height:1.6}
 /* 高级筛选面板 */
 .filter-panel{background:#fff;border:1px solid #e8eaee;border-radius:4px;margin-bottom:12px;position:relative}
 .fp-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:7px 12px;border-bottom:1px solid #f0f1f3;font-size:11px;color:#5a6168;min-height:34px}
