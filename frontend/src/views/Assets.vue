@@ -27,10 +27,16 @@
           <span class="sh-name">SHARE<br/>CREATORS</span>
         </div>
         <div class="sh-search">
-          <select class="sh-site" v-model="extSite" title="选择搜索网站">
-            <option value="">全部站点</option>
-            <option v-for="s in siteList" :key="s.id" :value="s.id">{{ s.name }}</option>
-          </select>
+          <div class="sh-site" :class="{open:siteOpen}" title="选择搜索网站" @click.stop="siteOpen=!siteOpen">
+            <span class="sh-site-cur">{{ currentSiteName }}</span>
+            <i class="el-icon-arrow-down sh-site-caret"></i>
+            <transition name="sh-drop">
+              <ul v-if="siteOpen" class="sh-site-menu" @click.stop>
+                <li :class="{on:!extSite}" @click="pickSite('')">全部站点</li>
+                <li v-for="s in siteList" :key="s.id" :class="{on:extSite===s.id}" @click="pickSite(s.id)">{{ s.name }}</li>
+              </ul>
+            </transition>
+          </div>
           <input v-model="search" placeholder="输入关键词搜索汽车高清图，如：奥迪A6L 外观 / 极氪001 内饰" @keyup.enter="enterSearch"/>
           <button @click="enterSearch"><i class="el-icon-search"></i></button>
         </div>
@@ -286,7 +292,7 @@ export default {
     extOptions:['PNG','JPG','SVG','MP4','WAV','STL','OBJ','GLB','WIRE','CATPART','PDF','TXT'],
     // 汽车常用网站高清图搜索
     ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false,site:'',siteName:''},
-    extSource:'', siteList:[], extSite:'',
+    extSource:'', siteList:[], extSite:'', siteOpen:false,
     extPreview:{show:false,item:null,src:'',tried:false}
   } },
   computed: {
@@ -355,11 +361,20 @@ export default {
       });
     },
     uploadUrl() { return '/api/asset-server/asset/upload?folder_id=' + (this.currentFolder||0) },
-    uploadHeaders() { return { Authorization: 'Bearer ' + localStorage.getItem('orange_token') } }
+    uploadHeaders() { return { Authorization: 'Bearer ' + localStorage.getItem('orange_token') } },
+    currentSiteName() {
+      if (!this.extSite) return '全部站点';
+      const s = this.siteList.find(x => x.id === this.extSite);
+      return s ? s.name : this.extSite;
+    }
   },
   created() { Promise.all([this.loadAssets(),this.loadFolders()]).catch(e=>this.$message.error(e.message));
     this.loadSiteList();
-    this._closeCtx = () => { this.ctx.show = false };
+    this._closeCtx = (ev) => {
+      this.ctx.show = false;
+      if (ev && ev.type === 'scroll' && ev.target && ev.target.closest && ev.target.closest('.sh-site-menu')) return;
+      this.siteOpen = false;
+    };
     window.addEventListener('click', this._closeCtx);
     window.addEventListener('scroll', this._closeCtx, true); },
   beforeDestroy() { window.removeEventListener('click', this._closeCtx); window.removeEventListener('scroll', this._closeCtx, true); },
@@ -390,6 +405,10 @@ export default {
     /* ---- 汽车常用网站高清图检索 ---- */
     loadSiteList(){
       api.get('/ai/image-search/sites').then(r=>{ this.siteList=(r&&r.sites)||[]; }).catch(()=>{});
+    },
+    pickSite(id){
+      this.extSite = id || '';
+      this.siteOpen = false;
     },
     runExtSearch(){
       const kw=(this.search||'').trim();
@@ -564,8 +583,18 @@ export default {
 .sh-mark i:nth-child(4){height:16px;background:#e05a5a}
 .sh-name{font-size:17px;font-weight:800;line-height:1.05;letter-spacing:.5px;color:#2b3138}
 .sh-search{display:flex;width:580px;max-width:94%;height:40px;margin-bottom:22px}
-.sh-site{width:128px;flex-shrink:0;border:1px solid #d8dce0;border-right:none;border-radius:3px 0 0 3px;background:#f7f8fa;color:#3a4152;font-size:12px;padding:0 8px;outline:none;cursor:pointer}
-.sh-site:focus{border-color:#35b57f}
+.sh-site{position:relative;width:132px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:6px;border:1px solid #d8dce0;border-right:none;border-radius:3px 0 0 3px;background:#fff;color:#2b3138;font-size:14px;padding:0 12px 0 14px;cursor:pointer;user-select:none;z-index:20}
+.sh-site:hover,.sh-site.open{border-color:#35b57f}
+.sh-site.open{border-bottom-color:#fff}
+.sh-site-cur{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-site-caret{font-size:12px;color:#5a6168;transition:transform .18s}
+.sh-site.open .sh-site-caret{transform:rotate(180deg);color:#26a174}
+.sh-site-menu{position:absolute;left:-1px;top:calc(100% + 6px);min-width:168px;max-width:280px;max-height:340px;overflow-y:auto;margin:0;padding:6px 0;list-style:none;background:#fff;border:1px solid #e6e8ec;border-radius:4px;box-shadow:0 6px 20px rgba(28,35,45,.12);z-index:60}
+.sh-site-menu li{padding:9px 18px;font-size:14px;line-height:20px;color:#2b3138;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s}
+.sh-site-menu li:hover{background:#f2f5f7}
+.sh-site-menu li.on{color:#1f9a6d;background:#f0faf6;font-weight:600}
+.sh-drop-enter-active,.sh-drop-leave-active{transition:opacity .12s ease,transform .12s ease}
+.sh-drop-enter,.sh-drop-leave-to{opacity:0;transform:translateY(-4px)}
 .sh-search input{flex:1;min-width:0;background:#fff;border:1px solid #d8dce0;border-right:none;color:#2b3138;padding:0 14px;font-size:13px;outline:none;border-radius:0}
 .sh-search input::placeholder{color:#aeb4bd}
 .sh-search input:focus{border-color:#35b57f}
