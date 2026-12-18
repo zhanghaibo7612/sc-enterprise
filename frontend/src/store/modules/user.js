@@ -15,6 +15,7 @@ const actions = {
   async loadMembers({ commit }) { const r = await api.get('/users'); commit('SET_MEMBERS', r); return r },
   async addMember({ dispatch }, data) { await api.post('/users', data); return dispatch('loadMembers') },
   async updateMember({ dispatch }, { id, data }) { await api.put(`/users/${id}`, data); return dispatch('loadMembers') },
+  async resetPassword({ dispatch }, { id, password }) { await api.put(`/users/${id}/password`, { password }); return dispatch('loadMembers') },
   async deleteMember({ dispatch }, id) { await api.delete(`/users/${id}`); return dispatch('loadMembers') }
 }
 export default { namespaced: true, state, mutations, actions }

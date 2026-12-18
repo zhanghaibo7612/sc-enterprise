@@ -135,7 +135,7 @@ def me(u=Depends(user_from_token)): return u
 
 @app.get("/api/users")
 def list_users(u=Depends(user_from_token)):
-    c=C.conn("user_service"); rows=c.execute("SELECT id,username,display_name,email,role,status,created_at FROM users ORDER BY id").fetchall(); c.close()
+    c=C.conn("user_service"); rows=c.execute("SELECT id,username,display_name,email,role,status,source,department,created_at FROM users ORDER BY id").fetchall(); c.close()
     return [dict(r) for r in rows]
 
 @app.post("/api/users")
@@ -163,6 +163,21 @@ def update_user(uid:int, data:dict=Body(...), u=Depends(rbac.require_admin)):
         C.log_action(c,u,"启用了成员" if data["status"]=="active" else "禁用了成员",row["display_name"])
     else:
         C.log_action(c,u,"更新了成员资料",data.get("displayName",row["display_name"]))
+    c.commit(); c.close(); return {"ok":True}
+
+@app.put("/api/users/{uid}/password")
+def reset_password(uid:int, data:dict=Body(...), u=Depends(rbac.require_admin)):
+    """管理员重置本地账户密码。域账号密码由域控管理，禁止在本地修改。"""
+    pwd = data.get("password") or ""
+    if len(pwd) < 6:
+        raise HTTPException(400, "密码长度至少 6 位")
+    c=C.conn("user_service")
+    row=c.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+    if not row: c.close(); raise HTTPException(404,"成员不存在")
+    if (row["source"] or "local") != "local":
+        c.close(); raise HTTPException(400,"域账号密码由域控管理，不能在本地修改")
+    c.execute("UPDATE users SET password_hash=? WHERE id=?",(C.hash_pwd(pwd),uid))
+    C.log_action(c,u,"重置了成员密码",row["display_name"])
     c.commit(); c.close(); return {"ok":True}
 
 @app.delete("/api/users/{uid}")

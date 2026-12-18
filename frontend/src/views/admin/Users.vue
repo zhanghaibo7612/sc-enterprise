@@ -28,7 +28,7 @@
         <el-table-column label="邮箱" prop="email" min-width="180"></el-table-column>
         <el-table-column label="角色" width="120"><template slot-scope="s"><el-select :value="s.row.role" size="mini" @change="changeRole(s.row,$event)"><el-option label="管理员" value="admin"/><el-option label="编辑者" value="editor"/><el-option label="查看者" value="viewer"/></el-select></template></el-table-column>
         <el-table-column label="状态" width="90"><template slot-scope="s"><el-tag :type="s.row.status==='active'?'success':'danger'" size="mini">{{ s.row.status==='active'?'正常':'禁用' }}</el-tag></template></el-table-column>
-        <el-table-column label="操作" width="150"><template slot-scope="s"><el-button type="text" size="mini" @click="toggle(s.row)">{{ s.row.status==='active'?'禁用':'启用' }}</el-button><el-button type="text" size="mini" @click="remove(s.row)">删除</el-button></template></el-table-column>
+        <el-table-column label="操作" width="210"><template slot-scope="s"><el-button type="text" size="mini" @click="toggle(s.row)">{{ s.row.status==='active'?'禁用':'启用' }}</el-button><el-button type="text" size="mini" :disabled="(s.row.source||'local')!=='local'" :title="(s.row.source||'local')==='local'?'重置本地账户密码':'域账号密码由域控管理'" @click="openPwd(s.row)">改密码</el-button><el-button type="text" size="mini" @click="remove(s.row)">删除</el-button></template></el-table-column>
       </el-table>
     </el-card>
 
@@ -42,6 +42,15 @@
       </el-form>
       <span slot="footer"><el-button size="small" @click="showAdd=false">取消</el-button><el-button size="small" type="primary" @click="add">添加</el-button></span>
     </el-dialog>
+
+    <el-dialog title="重置本地账户密码" :visible.sync="showPwd" width="420px">
+      <el-form label-width="88px" @submit.native.prevent>
+        <el-form-item label="账户"><b>{{ pwdForm.displayName }}</b>（{{ pwdForm.username }}）</el-form-item>
+        <el-form-item label="新密码"><el-input v-model="pwdForm.password" type="password" show-password placeholder="至少 6 位" autocomplete="new-password"/></el-form-item>
+        <el-form-item label="确认密码"><el-input v-model="pwdForm.confirm" type="password" show-password placeholder="再次输入新密码" autocomplete="new-password" @keyup.enter.native="submitPwd"/></el-form-item>
+      </el-form>
+      <span slot="footer"><el-button size="small" @click="showPwd=false">取消</el-button><el-button size="small" type="primary" :loading="pwdSaving" @click="submitPwd">保存新密码</el-button></span>
+    </el-dialog>
   </div>
 </template>
 
@@ -53,12 +62,14 @@ export default {
   data() { return {
     showAdd: false, loading: false,
     form: { displayName: '', username: '', email: '', password: '', role: 'editor' },
+    showPwd: false, pwdSaving: false,
+    pwdForm: { id: null, username: '', displayName: '', password: '', confirm: '' },
     ldap: { enabled: false, server: '', counts: {} }, testing: false, syncing: false
   } },
   computed: { ...mapState('user', ['members']) },
   created() { this.reload(); this.loadLdapStatus() },
   methods: {
-    ...mapActions('user', ['loadMembers', 'addMember', 'updateMember', 'deleteMember']),
+    ...mapActions('user', ['loadMembers', 'addMember', 'updateMember', 'deleteMember', 'resetPassword']),
     async reload() {
       this.loading = true
       try { await this.loadMembers() } catch (e) { this.$message.error(e.message) } finally { this.loading = false }
@@ -69,6 +80,21 @@ export default {
     changeRole(m, r) { this.updateMember({ id: m.id, data: { role: r } }).then(() => this.$message.success('角色已更新')).catch(e => this.$message.error(e.message)) },
     toggle(m) { this.updateMember({ id: m.id, data: { status: m.status==='active'?'disabled':'active' } }).then(() => this.$message.success('状态已更新')).catch(e => this.$message.error(e.message)) },
     remove(m) { this.$confirm(`删除「${m.display_name}」？`).then(() => this.deleteMember(m.id)).then(() => this.$message.success('已删除')).catch(() => {}) },
+    openPwd(m) {
+      if ((m.source || 'local') !== 'local') return this.$message.warning('域账号密码由域控管理，不能在本地修改')
+      this.pwdForm = { id: m.id, username: m.username, displayName: m.display_name, password: '', confirm: '' }
+      this.showPwd = true
+    },
+    submitPwd() {
+      const f = this.pwdForm
+      if (!f.password || f.password.length < 6) return this.$message.warning('密码长度至少 6 位')
+      if (f.password !== f.confirm) return this.$message.warning('两次输入的密码不一致')
+      this.pwdSaving = true
+      this.resetPassword({ id: f.id, password: f.password })
+        .then(() => { this.$message.success(`已更新「${f.displayName}」的登录密码`); this.showPwd = false })
+        .catch(e => this.$message.error(e.message))
+        .finally(() => { this.pwdSaving = false })
+    },
     add() {
       if (!this.form.username || !this.form.displayName) return this.$message.warning('请填写姓名和用户名')
       this.addMember(this.form).then(() => { this.$message.success('已添加'); this.showAdd = false; this.form = { displayName:'',username:'',email:'',password:'',role:'editor' } }).catch(e => this.$message.error(e.message))
