@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Depends, Header, Body
 from fastapi.middleware.cors import CORSMiddleware
 from shared import common as C
+from shared import rbac
 import ldap_client as LDAP
 
 app = FastAPI(title="Orange user-service", version="1.1")
@@ -138,7 +139,7 @@ def list_users(u=Depends(user_from_token)):
     return [dict(r) for r in rows]
 
 @app.post("/api/users")
-def add_user(data:dict=Body(...), u=Depends(user_from_token)):
+def add_user(data:dict=Body(...), u=Depends(rbac.require_admin)):
     name=(data.get("username") or "").strip()
     if not name: raise HTTPException(400,"用户名不能为空")
     c=C.conn("user_service")
@@ -149,7 +150,7 @@ def add_user(data:dict=Body(...), u=Depends(user_from_token)):
     C.log_action(c,u,"添加了成员",name); c.commit(); c.close(); return {"ok":True}
 
 @app.put("/api/users/{uid}")
-def update_user(uid:int, data:dict=Body(...), u=Depends(user_from_token)):
+def update_user(uid:int, data:dict=Body(...), u=Depends(rbac.require_admin)):
     c=C.conn("user_service")
     row=c.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
     if not row: c.close(); raise HTTPException(404,"成员不存在")
@@ -165,7 +166,7 @@ def update_user(uid:int, data:dict=Body(...), u=Depends(user_from_token)):
     c.commit(); c.close(); return {"ok":True}
 
 @app.delete("/api/users/{uid}")
-def delete_user(uid:int, u=Depends(user_from_token)):
+def delete_user(uid:int, u=Depends(rbac.require_admin)):
     c=C.conn("user_service")
     row=c.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
     if not row: c.close(); raise HTTPException(404,"成员不存在")
@@ -261,7 +262,7 @@ def ldap_test(u=Depends(user_from_token)):
 
 
 @app.post("/api/ldap/sync")
-def ldap_sync(u=Depends(user_from_token)):
+def ldap_sync(u=Depends(rbac.require_admin)):
     if not LDAP.enabled():
         raise HTTPException(400, "LDAP 未启用或未配置完整，请检查 .env")
     try:

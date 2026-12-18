@@ -22,6 +22,22 @@ import time
 import struct
 import threading
 import subprocess
+import json as _json
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_CFG_PATH = os.path.join(_ROOT, "data", "system_config.json")
+
+def _cfg(key, default):
+    """读管理员配置中心的值（改完即时生效），环境变量/默认值兜底。"""
+    try:
+        with open(_CFG_PATH, "r", encoding="utf-8") as f:
+            blob = _json.load(f)
+        for group in blob.values():
+            if isinstance(group, dict) and key in group:
+                return group[key]
+    except Exception:
+        pass
+    return os.environ.get(key, default)
 
 IS_WIN = sys.platform.startswith("win")
 CLSID_EDRAWINGS = "{0FEA599D-6369-4811-8D00-E52B8A59C901}"
@@ -265,7 +281,7 @@ def alias_tol():
     可用环境变量 ALIAS_TOL 覆盖（如 0.05 换更快的加载）。
     """
     try:
-        return float(os.environ.get("ALIAS_TOL", "0.01"))
+        return float(_cfg("ALIAS_TOL", "0.01"))
     except (TypeError, ValueError):
         return 0.01
 
@@ -397,8 +413,8 @@ def read_face_groups(stl_path, ntri):
         return None
 
 
-def _alias_worker(src_path, out_stl, tol=None):
-    """子进程：AlToObj 把 WIRE 转成带三角面的 OBJ，清理离群点后导出 STL + 曲面分组。"""
+def _alias_worker(src_path, out_stl, tol=None, output_format="stl"):
+    """子进程：Alias AlToObj 细分 WIRE，清理伪面；可直接生成 CVM1，不必经过 STL。"""
     import math
     import shutil
     import tempfile
@@ -416,7 +432,7 @@ def _alias_worker(src_path, out_stl, tol=None):
     # 上限卡在 1.6M 会被迫放宽到 0.024mm，等于白丢精度。默认放到 360 万，
     # 真遇到超大装配仍可用 CAD_MAX_TRIS 往下调。
     # 超出后按 sqrt(面数比) 放宽容差重转一次（弦高与面数近似成平方反比）。
-    max_tris = int(os.environ.get("CAD_MAX_TRIS", "3600000"))
+    max_tris = int(_cfg("CAD_MAX_TRIS", "3600000"))
 
     work = tempfile.mkdtemp(prefix="alias_wire_")
     obj_path = os.path.join(work, "mesh.obj")
@@ -555,11 +571,39 @@ def _alias_worker(src_path, out_stl, tol=None):
             print("all faces degenerate after clean", file=sys.stderr)
             return 6
 
-        write_binary_stl(out_stl, safe, f)
-        # 曲面分组与 STL 面序严格一致：cad_mesh_prep 直接按序号对齐
-        write_face_groups(out_stl, g)
-        n = stl_triangle_count(out_stl)
-        _write_srcinfo(out_stl, tol_req, tol_used)
+        if output_format == "cvm":
+            # Preserve Alias's NURBS-face groups and build the browser mesh directly
+            # from the cleaned triangles. No STL file is created in this web path.
+            import cad_mesh_prep as MP
+            # The default OBJ tessellation has already discarded the NURBS parameter
+            # domains. Export the source B-spline control nets as a second OBJ and sample
+            # their true U/V isoparms for the viewer's Alias wireframe mode.
+            nurbs_path = os.path.join(work, "nurbs.obj")
+            nurbs_lines = None
+            try:
+                proc = subprocess.run(
+                    [altobj, "-c", "-i", os.path.abspath(src_path), "-o", nurbs_path, "-u", "2"],
+                    cwd=work, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=900)
+                if proc.returncode == 0 and os.path.isfile(nurbs_path) and os.path.getsize(nurbs_path) > 100:
+                    nurbs_lines = MP.read_alias_nurbs_isolines(nurbs_path)
+                    print("Alias native isoparms: %d line segments" % (len(nurbs_lines) // 2), file=sys.stderr)
+                else:
+                    print("AlToObj -c surface export unavailable; using mesh fallback: %s"
+                          % (proc.stderr or "")[-250:], file=sys.stderr)
+            except Exception as e:
+                print("AlToObj -c isoparm export failed: %r" % e, file=sys.stderr)
+            built = MP.build_mesh_from_triangles(safe[f], face_groups=g,
+                                                  stitch_tol=MP.DEFAULT_STITCH,
+                                                  verbose=True, label="Alias WIRE",
+                                                  nurbs_lines=nurbs_lines)
+            MP.write_cvm1(out_stl, *built)
+            n = int(built[0].get("tris", 0))
+        else:
+            write_binary_stl(out_stl, safe, f)
+            # 曲面分组与 STL 面序严格一致：cad_mesh_prep 直接按序号对齐
+            write_face_groups(out_stl, g)
+            n = stl_triangle_count(out_stl)
+            _write_srcinfo(out_stl, tol_req, tol_used)
         print("alias wire -> %d triangles / %d surfaces (tol %.4f)"
               % (n, len(np.unique(g)), tol_used))
         return 0 if n > 0 else 7
@@ -611,9 +655,12 @@ def convert_to_stl(src_path, out_stl, timeout=300):
 if __name__ == "__main__":
     if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
         sys.exit(_worker_main(sys.argv[2], sys.argv[3],
-                              timeout=int(os.environ.get("CAD_TIMEOUT", "300"))))
+                              timeout=int(_cfg("CAD_TIMEOUT", "300"))))
     if len(sys.argv) >= 4 and sys.argv[1] == "--worker-alias":
         sys.exit(_alias_worker(sys.argv[2], sys.argv[3], tol=alias_tol()))
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker-alias-cvm":
+        tol = float(_cfg("ALIAS_WEB_TOL", "0.1"))
+        sys.exit(_alias_worker(sys.argv[2], sys.argv[3], tol=tol, output_format="cvm"))
     if len(sys.argv) == 3 and sys.argv[1] == "--probe":
         ok, msg, n = convert_to_stl(sys.argv[2],
                                     os.path.splitext(sys.argv[2])[0] + "__mesh.stl")

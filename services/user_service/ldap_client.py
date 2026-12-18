@@ -74,7 +74,18 @@ _load_dotenv()
 
 
 def _env(k, default=""):
-    return (os.getenv(k) or default).strip()
+    # 配置中心（管理员界面）优先，环境变量兜底
+    val = None
+    try:
+        from shared import config_store as CFG
+        val = CFG.setting(k, None)
+    except Exception:
+        pass
+    if val is None:
+        val = os.getenv(k, default)
+    if isinstance(val, bool):
+        val = "1" if val else "0"
+    return str(val or "").strip()
 
 
 def config():
@@ -129,7 +140,7 @@ def _connect(cfg=None, bind=True):
                         tls=tls, get_info=LDAP_ALL, connect_timeout=cfg["timeout"])
         if bind:
             dn = cfg["bind_dn"]
-            pw = os.getenv("LDAP_BIND_PASSWORD", "")
+            pw = _env("LDAP_BIND_PASSWORD", "")
             if not dn or not pw:
                 return None, "LDAP_BIND_DN / LDAP_BIND_PASSWORD 未配置"
             conn = Connection(server, user=dn, password=pw, auto_bind=True,

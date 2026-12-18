@@ -2,13 +2,15 @@ const path = require('path')
 const { VueLoaderPlugin } = require('vue-loader')
 const HtmlWebpackPlugin = require('html-webpack-plugin')
 
-module.exports = {
+module.exports = (env, argv) => ({
   entry: './src/main.js',
   output: {
     path: path.resolve(__dirname, 'dist'),
     filename: '[name].[contenthash:8].js',
     chunkFilename: 'view.[name].[contenthash:8].js',
-    publicPath: 'auto'
+    // dev 下深链接（如 /admin/login）用 'auto' 会把 bundle 解析成 /admin/main.xxx.js 而 404；
+    // 开发服务器固定用绝对路径 '/'，生产构建保持 'auto'（相对部署）。
+    publicPath: argv && argv.mode === 'development' ? '/' : 'auto'
   },
   resolve: {
     extensions: ['.js', '.vue', '.json'],
@@ -37,4 +39,4 @@ module.exports = {
     historyApiFallback: true,
     proxy: [{ context: ['/api'], target: 'http://127.0.0.1:8200', changeOrigin: true }]
   }
-}
+})

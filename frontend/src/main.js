@@ -12,11 +12,39 @@ import './styles.css'
 Vue.use(ElementUI, { size: 'small' })
 Vue.config.productionTip = false
 
+function role() {
+  try { return (JSON.parse(localStorage.getItem('orange_user') || '{}') || {}).role || '' } catch (e) { return '' }
+}
+
 router.beforeEach((to, from, next) => {
   NProgress.start()
   const token = localStorage.getItem('orange_token')
-  if (to.path !== '/login' && !token) return next('/login')
-  if (to.path === '/login' && token) return next('/dashboard')
+  const meta = to.meta || {}
+  const isAdminArea = meta.admin === true || (to.path || '').startsWith('/admin')
+  const isAdminLogin = to.path === '/admin/login'
+
+  if (isAdminLogin) {
+    // 管理后台登录页：已登录且是 admin 直接进后台，否则允许进入（可重新登录）
+    if (token && role() === 'admin') return next('/admin/settings')
+    return next()
+  }
+
+  if (!token) {
+    // 已在对应登录页则放行，避免重定向到自身导致死循环
+    const loginPath = isAdminArea ? '/admin/login' : '/login'
+    return next(to.path === loginPath ? undefined : loginPath)
+  }
+
+  if (isAdminArea) {
+    // 管理后台：必须是 admin 角色
+    if (role() !== 'admin') {
+      return next('/dashboard')
+    }
+    return next()
+  }
+
+  // 普通用户界面：/login 已登录则跳工作台
+  if (to.path === '/login') return next('/dashboard')
   next()
 })
 router.afterEach(() => NProgress.done())

@@ -15,6 +15,15 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_ROOT = os.path.join(BASE, "data", "objects")
 
 
+def _setting(key, default):
+    """配置中心优先，环境变量兜底（管理界面改动即时生效）。"""
+    try:
+        from shared import config_store as CFG
+        return CFG.setting(key, os.getenv(key, default))
+    except Exception:
+        return os.getenv(key, default)
+
+
 class StorageBackend(ABC):
     @abstractmethod
     def put(self, data: bytes, ext: str = "") -> dict:
@@ -77,12 +86,12 @@ class MinioStorage(StorageBackend):
     def __init__(self):
         from minio import Minio
         self.client = Minio(
-            os.getenv("MINIO_ENDPOINT", "127.0.0.1:9000"),
-            access_key=os.getenv("MINIO_KEY", "minioadmin"),
-            secret_key=os.getenv("MINIO_SECRET", "minioadmin"),
-            secure=os.getenv("MINIO_SECURE", "false").lower() == "true",
+            _setting("MINIO_ENDPOINT", "127.0.0.1:9000"),
+            access_key=_setting("MINIO_KEY", "minioadmin"),
+            secret_key=_setting("MINIO_SECRET", "minioadmin"),
+            secure=str(_setting("MINIO_SECURE", "false")).lower() == "true",
         )
-        self.bucket = os.getenv("MINIO_BUCKET", "prism-assets")
+        self.bucket = _setting("MINIO_BUCKET", "prism-assets")
         if not self.client.bucket_exists(self.bucket):
             self.client.make_bucket(self.bucket)
 
@@ -114,7 +123,7 @@ def _td(seconds):
 
 
 def get_storage() -> StorageBackend:
-    backend = os.getenv("STORAGE_BACKEND", "local").lower()
+    backend = str(_setting("STORAGE_BACKEND", "local")).lower()
     if backend == "minio":
         return MinioStorage()
     return LocalStorage()

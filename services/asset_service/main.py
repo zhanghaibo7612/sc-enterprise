@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Depends, Header, Body, UploadFile, F
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from shared import common as C
+from shared import config_store as CFG
 from shared.storage import get_storage, LOCAL_ROOT
 
 app = FastAPI(title="Orange asset-service", version="1.0")
@@ -313,7 +314,7 @@ def asset_alias_cvm(aid:int, refresh:int=0, u=Depends(auth)):
     try: src=storage.get_path(row["object_key"])
     except RuntimeError: raise HTTPException(400,"Alias 曲面预览目前要求本地存储")
     if not os.path.isfile(src): raise HTTPException(404,"WIRE 源文件不存在")
-    try: tol=max(0.01,min(1.0,float(os.environ.get("ALIAS_WEB_TOL","0.1"))))
+    try: tol=max(0.01,min(1.0,float(CFG.setting("ALIAS_WEB_TOL","0.1"))))
     except ValueError: tol=0.1
     os.makedirs(ALIAS_CVM_DIR,exist_ok=True)
     key=(row["object_key"] or str(aid)).replace("/","_").replace("\\","_")
@@ -329,17 +330,22 @@ def asset_alias_cvm(aid:int, refresh:int=0, u=Depends(auth)):
         return FileResponse(out,media_type="application/octet-stream",filename=os.path.basename(out),headers=headers)
     job=_ALIAS_CVM_JOBS.get(aid)
     if job and job.get("status")=="ready" and not os.path.isfile(out): job=None
-    if job and job.get("status")=="failed" and time.time()-job.get("ts",0)>30: job=None
+    # 失败后不再自动重试：前端每 2.5s 轮询，旧逻辑 30s 后清空 job 会再启动一个
+    # 转换线程，反复失败留下上百个 .tmp 并把网关拖垮。只有显式 refresh=1 才重试。
+    if job and job.get("status")=="failed":
+        return JSONResponse({"status":"failed","msg":job.get("msg","Alias 网格预处理失败")},status_code=503)
     if not job:
-        import threading
+        import threading, glob
+        # 清理上次失败遗留的临时文件，避免堆积
+        for stale in glob.glob(out + ".*.tmp"):
+            try: os.remove(stale)
+            except OSError: pass
         lock=_ALIAS_CVM_LOCKS.setdefault(out,threading.Lock())
         _ALIAS_CVM_JOBS[aid]={"status":"converting","msg":"Alias 正在以原生细分生成网页网格…","ts":time.time()}
         def run():
             with lock: _alias_cvm_convert_worker(aid,src,out,tol)
         threading.Thread(target=run,daemon=True).start()
         _log(u,"启动 Alias 原生曲面网页渲染",row["name"])
-    elif job.get("status")=="failed":
-        return JSONResponse({"status":"failed","msg":job.get("msg","Alias 网格预处理失败")},status_code=503)
     return JSONResponse({"status":"converting","msg":_ALIAS_CVM_JOBS.get(aid,{}).get("msg","Alias 网页曲面网格生成中…")},status_code=202)
 
 
@@ -746,4 +752,5 @@ def del_share(sid:int,u=Depends(auth)):
     c=C.conn("asset_service"); c.execute("DELETE FROM shares WHERE id=?",(sid,)); c.commit(); c.close(); return {"ok":True}
 
 @app.get("/health")
+@app.get("/api/asset-server/health")
 def health(): return {"service":"asset-service","status":"ok","storage":type(storage).__name__}

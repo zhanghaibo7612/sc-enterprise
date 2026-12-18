@@ -8,7 +8,14 @@ from datetime import datetime, timedelta
 
 import jwt
 
-SECRET = os.getenv("JWT_SECRET", "orange-enterprise-local-secret")
+def _secret():
+    # 配置中心优先，环境变量兜底
+    try:
+        from shared import config_store as CFG
+        return CFG.setting("JWT_SECRET", os.getenv("JWT_SECRET", "orange-enterprise-local-secret"))
+    except Exception:
+        return os.getenv("JWT_SECRET", "orange-enterprise-local-secret")
+
 ALGO = "HS256"
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
@@ -44,11 +51,11 @@ def verify_pwd(pwd: str, stored: str) -> bool:
 
 def make_token(user_id: int, username: str, role: str, display_name: str = "") -> str:
     return jwt.encode({"uid": user_id, "uname": username, "role": role, "dname": display_name,
-                       "exp": datetime.now() + timedelta(days=7)}, SECRET, algorithm=ALGO)
+                       "exp": datetime.now() + timedelta(days=7)}, _secret(), algorithm=ALGO)
 
 
 def decode_token(token: str) -> dict:
-    return jwt.decode(token, SECRET, algorithms=[ALGO])
+    return jwt.decode(token, _secret(), algorithms=[ALGO])
 
 
 def log_action(conn_obj, user: dict, action: str, target: str = ""):

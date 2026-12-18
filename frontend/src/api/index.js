@@ -11,8 +11,13 @@ http.interceptors.response.use(
   res => res.data,
   err => {
     if (err.response?.status === 401) {
-      localStorage.removeItem('orange_token')
-      if (router.currentRoute.path !== '/login') router.push('/login')
+      localStorage.removeItem('orange_token'); localStorage.removeItem('orange_user')
+      const inAdmin = router.currentRoute.path.startsWith('/admin')
+      if (inAdmin) {
+        if (router.currentRoute.path !== '/admin/login') router.push('/admin/login')
+      } else if (router.currentRoute.path !== '/login') {
+        router.push('/login')
+      }
     }
     return Promise.reject(new Error(err.response?.data?.detail || '请求失败'))
   }
