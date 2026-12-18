@@ -25,6 +25,8 @@
                        active-color="#009e8e" @change="touch(g.id)" />
             <el-input-number v-else-if="f.type==='number'" v-model="draft[g.id][f.key]"
                              size="small" :controls="false" style="width:260px" @change="touch(g.id)" />
+            <el-input v-else-if="f.type==='textarea'" type="textarea" v-model="draft[g.id][f.key]"
+                      :rows="14" resize="vertical" class="ta" @input="touch(g.id)" />
             <el-input v-else v-model="draft[g.id][f.key]" size="small" style="width:360px"
                       :placeholder="f.sensitive ? (draft[g.id][f.key] ? '已配置，留空不修改' : '未配置') : ''"
                       @input="touch(g.id)" />
@@ -50,7 +52,7 @@ export default {
   },
   methods: {
     ...mapActions('admin', ['loadSchema', 'loadConfig', 'saveConfig']),
-    iconFor(id) { return { cad: 'el-icon-cpu', storage: 'el-icon-folder-opened', integration: 'el-icon-link' }[id] || 'el-icon-setting' },
+    iconFor(id) { return { search: 'el-icon-picture-outline', cad: 'el-icon-cpu', storage: 'el-icon-folder-opened', integration: 'el-icon-link' }[id] || 'el-icon-setting' },
     fieldsOf(gid) { const g = this.groupList.find(x => x.id === gid); return g ? g.fields : [] },
     touch(gid) { this.$set(this.dirty, gid, true) },
     async reload() {
@@ -89,7 +91,9 @@ export default {
 .group-head{display:flex;align-items:center;gap:11px;padding:14px 18px;background:#fafbfc;border-bottom:1px solid #eef0f4}
 .group-head .el-button{margin-left:auto}
 .gicon{width:34px;height:34px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:16px}
-.g-cad{background:#5b7fe0}.g-storage{background:#00a89c}.g-integration{background:#a05fd0}
+.g-cad{background:#5b7fe0}.g-storage{background:#00a89c}.g-integration{background:#a05fd0}.g-search{background:#e08a2e}
+.ta{width:100%;max-width:520px}
+.ta ::v-deep .el-textarea__inner{font-family:Consolas,Menlo,monospace;font-size:12px;line-height:1.65;color:#2a3040}
 .gname{font-size:14px;font-weight:600;color:#2a3040}.gid{font-size:10px;color:#a0a5b2;font-family:monospace;margin-top:2px}
 .fields{padding:8px 18px 16px}
 .field{display:flex;padding:12px 0;border-bottom:1px solid #f2f3f7}

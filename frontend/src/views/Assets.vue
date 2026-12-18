@@ -34,7 +34,7 @@
           <span @click="$router.push('/aigc')"><i class="el-icon-upload"></i> AIGC</span>
           <span @click="$router.push('/members')"><i class="el-icon-user"></i> 添加成员</span>
         </div>
-        <div class="sh-src-hint">已接入汽车图库 · 仅检索高清图（长边 ≥ 1280px）：汽车之家 · 易车 · 懂车帝 · 太平洋汽车 · 爱卡汽车 · 网上车市 · 有驾</div>
+        <div class="sh-src-hint">已接入汽车媒体 · 汽车设计 · 图库 · 车企官网等高清图站点（站点清单可在管理后台「系统参数 → 图片搜索站点」配置）· 仅检索高清图（长边 ≥ 1280px）</div>
       </div>
       <!-- 高级筛选面板 -->
       <div class="filter-panel">
@@ -131,11 +131,11 @@
 
       <!-- 汽车常用网站高清图检索结果 -->
       <div class="ext-wrap" v-if="ext.loading || ext.error || ext.searched">
-        <div v-if="ext.loading" class="ext-box"><i class="el-icon-loading"></i> 正在从汽车之家 / 易车 / 懂车帝 / 太平洋汽车 / 爱卡汽车 / 网上车市 检索「{{ ext.kw }}」高清图…</div>
+        <div v-if="ext.loading" class="ext-box"><i class="el-icon-loading"></i> 正在从已配置的图库站点检索「{{ ext.kw }}」高清图…</div>
         <div v-else-if="ext.error" class="ext-box err">高清图搜索失败：{{ ext.error }}（<a href="javascript:;" @click="runExtSearch">重试</a>）</div>
         <template v-else>
           <div class="ext-head">
-            <div class="ext-title">汽车图库 · 高清参考图<span class="ext-sub">「{{ ext.kw }}」{{ extFiltered.length }} 张 · 仅显示长边≥1280px 高清图</span></div>
+            <div class="ext-title">汽车图库 · 高清参考图<span class="ext-sub">「{{ ext.kw }}」{{ extFiltered.length }} 张 · 仅显示长边≥1280px 高清图<template v-if="ext.sites"> · 已配置 {{ ext.sites }} 个站点<template v-if="ext.strict">（严格仅清单内）</template></template></span></div>
             <div class="ext-srcs">
               <span class="ext-src" :class="{on:!extSource}" @click="extSource=''">全部 {{ ext.items.length }}</span>
               <span class="ext-src" v-for="s in ext.sources" :key="s.id" :class="{on:extSource===s.id}" @click="extSource=s.id">{{ s.name }} {{ s.count }}</span>
@@ -281,7 +281,7 @@ export default {
     shapeOptions:['横图','竖图','方图','水平全景','垂直全景','其他'],
     extOptions:['PNG','JPG','SVG','MP4','WAV','STL','OBJ','GLB','WIRE','CATPART','PDF','TXT'],
     // 汽车常用网站高清图搜索
-    ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false},
+    ext:{loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false},
     extSource:'',
     extPreview:{show:false,item:null,src:'',tried:false}
   } },
@@ -389,17 +389,18 @@ export default {
       if(this.ext.loading) return;
       this.searchHome=false;
       this.extSource='';
-      this.ext={loading:true,error:'',kw,items:[],sources:[],searched:false};
+      this.ext={loading:true,error:'',kw,items:[],sources:[],searched:false,sites:0,strict:false};
       api.get('/ai/image-search',{params:{q:kw,limit:60}}).then(r=>{
         if(this.ext.kw!==kw) return;
         this.ext.items=r.items||[]; this.ext.sources=r.sources||[]; this.ext.searched=true;
+        this.ext.sites=r.sites||0; this.ext.strict=!!r.strict;
       }).catch(e=>{
         if(this.ext.kw!==kw) return;
         this.ext.error=(e&&e.message)||'请求失败'; this.ext.searched=true;
       }).finally(()=>{ if(this.ext.kw===kw) this.ext.loading=false; });
     },
     resetExt(){
-      this.ext={loading:false,error:'',kw:'',items:[],sources:[],searched:false};
+      this.ext={loading:false,error:'',kw:'',items:[],sources:[],searched:false,sites:0,strict:false};
       this.extSource='';
     },
     proxyUrl(u, ref, dlName){

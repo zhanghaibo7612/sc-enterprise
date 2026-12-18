@@ -13,6 +13,7 @@
 import os
 import json
 import threading
+from .search_sites_default import DEFAULT_SEARCH_SITES
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE, "data", "system_config.json")
@@ -43,6 +44,15 @@ SCHEMA = {
         {"key": "MINIO_SECRET", "label": "MinIO Secret Key", "type": "text", "default": "", "sensitive": True},
         {"key": "MINIO_SECURE", "label": "MinIO 使用 HTTPS", "type": "bool", "default": False},
     ],
+    "search": [
+        {"key": "SEARCH_SITES", "label": "图片搜索站点", "type": "textarea", "default": DEFAULT_SEARCH_SITES,
+         "hint": "每行一个站点地址/域名（可带 *. 或 http:// 前缀，会自动规范化），子域名自动匹配。"
+                 "可用「域名 | 展示名」自定义标签；# 开头为注释。保存后下一次搜索立即按新清单过滤。"},
+        {"key": "SEARCH_STRICT", "label": "仅保留清单内站点", "type": "bool", "default": False,
+         "hint": "开启后只返回清单内站点的图片；关闭时清单内站点优先，结果不足时补入其他站点的高清图（标记为「其他站点」）。"},
+        {"key": "SEARCH_CACHE_MINUTES", "label": "结果缓存时间 (分钟)", "type": "number", "default": 10,
+         "hint": "同一关键词在缓存时间内的重复搜索直接返回上次结果。"},
+    ],
     "integration": [
         {"key": "LDAP_ENABLED", "label": "启用域账号登录 (LDAP)", "type": "bool", "default": False,
          "hint": "开启后用 AD 域账号认证；连不上时自动回落到本地账号。"},
@@ -62,6 +72,7 @@ SCHEMA = {
 }
 
 GROUPS = {
+    "search": "图片搜索站点",
     "cad": "CAD 转换参数",
     "storage": "对象存储配置",
     "integration": "系统 / 集成配置",
@@ -116,7 +127,8 @@ def setting(key: str, default=None):
     for group, fields in SCHEMA.items():
         for f in fields:
             if f["key"] == key:
-                return get_config(group, key, default)
+                # 未在配置文件/环境变量里设置时，回落到 SCHEMA 里的默认值
+                return get_config(group, key, f.get("default", default))
     return os.environ.get(key, default)
 
 
@@ -144,6 +156,8 @@ def update(group: str, values: dict) -> dict:
                     continue
             elif f["type"] == "bool":
                 v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
+            elif f["type"] == "textarea":
+                v = "" if v is None else str(v)
             bucket[k] = v
         _write(stored)
     return all_values(mask=True)[group]
